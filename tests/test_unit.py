@@ -1,0 +1,507 @@
+# -*- coding: utf-8 -*-
+"""核心逻辑单元测试（离线、纯逻辑、不依赖真实网络）。
+
+运行: python -m unittest tests.test_unit -v
+"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+os.environ.setdefault("ZHUANJIA_DATA_DIR", tempfile.mkdtemp(prefix="sr_unit_"))
+
+
+def make_cfg(channels=(), aliases=(), settings_over=None):
+    from backend import store as store_mod
+    settings = {**store_mod.DEFAULT_SETTINGS, **(settings_over or {})}
+    return {
+        "settings": settings,
+        "channels": list(channels),
+        "aliases": list(aliases),
+        "api_keys": [],
+        "free_custom": [],
+        "free_results": {},
+    }
+
+
+def ch(cid, name="渠道", base="http://x/v1", models=("m1",), priority=100, weight=1, enabled=True, key="k"):
+    return {"id": cid, "name": name, "base_url": base, "api_key": key, "models": list(models),
+            "priority": priority, "weight": weight, "enabled": enabled, "timeout": None, "note": ""}
+
+
+class FakeStore:
+    """注入 router_engine / keys / freecatalog 的轻量替身，避免触碰真实配置。"""
+
+    def __init__(self, cfg):
+        self.config = cfg
+
+    @property
+    def settings(self):
+        return self.config["settings"]
+
+    def save(self):
+        pass
+
+    def today_stats(self):
+        return {"total": 0, "success": 0}
+
+
+def inject(cfg):
+    from backend import store as store_mod
+    fake = FakeStore(cfg)
+    patches = [mock.patch.object(store_mod, "store", fake),
+               mock.patch.object(store_mod, "get_store", lambda: fake)]
+    for p in patches:
+        p.start()
+    return patches
+
+
+def release(patches):
+    for p in patches:
+        p.stop()
+
+
+# ---------------------------------------------------------------- 熔断器
+
+class TestCircuitBreaker(unittest.TestCase):
+    def setUp(self):
+        self.patches = inject(make_cfg())
+        from backend import router_engine
+        self.re = router_engine
+        self.br = self.re.CircuitBreaker()
+
+    def tearDown(self):
+        release(self.patches)
+
+    def test_below_threshold_not_open(self):
+        for _ in range(2):  # 阈值 3
+            self.br.record_failure("a", "err")
+        self.assertFalse(self.br.is_open("a"))
+
+    def test_reaches_threshold_opens(self):
+        for _ in range(3):
+            self.br.record_failure("a", "err")
+        self.assertTrue(self.br.is_open("a"))
+
+    def test_success_resets(self):
+        self.br.record_failure("a", "err")
+        self.br.record_failure("a", "err")
+        self.br.record_success("a")
+        for _ in range(2):
+            self.br.record_failure("a", "err")
+        self.assertFalse(self.br.is_open("a"))
+
+    def test_cooldown_expires(self):
+        for _ in range(3):
+            self.br.record_failure("a", "err")
+        self.assertTrue(self.br.is_open("a"))
+        # 时间推进 61 秒（冷却 60s）
+        with mock.patch.object(self.re, "time") as t:
+            t.time.return_value = __import__("time").time() + 61
+            self.assertFalse(self.br.is_open("a"))
+
+    def test_channels_isolated(self):
+        for _ in range(3):
+            self.br.record_failure("a", "err")
+        self.assertFalse(self.br.is_open("b"))
+
+    def test_snapshot_filters(self):
+        for _ in range(3):
+            self.br.record_failure("a", "err")
+        snap = self.br.snapshot()
+        self.assertIn("a", snap)
+
+
+# ---------------------------------------------------------------- 候选选择
+
+class TestCandidates(unittest.TestCase):
+    def setUp(self):
+        self.channels = [
+            ch("c1", "A", models=("m",), priority=30),
+            ch("c2", "B", models=("m",), priority=10),
+            ch("c3", "C", models=("m",), priority=20),
+            ch("c4", "D", models=("other",), priority=1, enabled=False),
+        ]
+        self.patches = inject(make_cfg(self.channels))
+        from backend import router_engine
+        self.re = router_engine
+        # 每个用例独立熔断器，避免模块级单例跨用例串扰
+        self.re.breaker = self.re.CircuitBreaker()
+
+    def tearDown(self):
+        release(self.patches)
+
+    def test_priority_order(self):
+        got = [c["id"] for c, _ in self.re.candidates_for("m")]
+        self.assertEqual(got, ["c2", "c3", "c1"])
+
+    def test_disabled_channel_excluded(self):
+        got = [c["id"] for c, _ in self.re.candidates_for("m")]
+        self.assertNotIn("c4", got)
+
+    def test_alias_chain_order_and_dedupe(self):
+        release(self.patches)
+        cfg = make_cfg(
+            self.channels[:3],
+            aliases=[{"id": "al", "alias": "best", "targets": [
+                {"channel_id": "c3", "model": "m"},
+                {"channel_id": "c3", "model": "m"},  # 重复
+                {"channel_id": "c1", "model": "m"},
+            ], "enabled": True}],
+        )
+        p = inject(cfg)
+        try:
+            got = [c["id"] for c, _ in self.re.candidates_for("best")]
+            self.assertEqual(got, ["c3", "c1"])
+        finally:
+            release(p)
+
+    def test_alias_disabled_falls_back_to_direct(self):
+        release(self.patches)
+        cfg = make_cfg(self.channels[:3], aliases=[
+            {"id": "al", "alias": "best", "targets": [{"channel_id": "c3", "model": "m"}], "enabled": False}])
+        p = inject(cfg)
+        try:
+            # 别名停用 + 无渠道声明 "best" → 无候选；请求渠道声明的模型仍正常直连
+            self.assertEqual([c["id"] for c, _ in self.re.candidates_for("best")], [])
+            self.assertEqual([c["id"] for c, _ in self.re.candidates_for("m")], ["c2", "c3", "c1"])
+        finally:
+            release(p)
+
+    def test_case_insensitive_fallback(self):
+        release(self.patches)
+        cfg = make_cfg([ch("c5", "E", models=("GLM-4-Flash",))])
+        p = inject(cfg)
+        try:
+            got = [c["id"] for c, _ in self.re.candidates_for("glm-4-flash")]
+            self.assertEqual(got, ["c5"])
+        finally:
+            release(p)
+
+    def test_auto_model(self):
+        got = [c["id"] for c, _ in self.re.candidates_for("auto")]
+        self.assertEqual(len(got), 3)
+
+    def test_open_breaker_skipped(self):
+        self.re.breaker.record_failure("c2", "e")
+        self.re.breaker.record_failure("c2", "e")
+        self.re.breaker.record_failure("c2", "e")
+        got = [c["id"] for c, _ in self.re.candidates_for("m")]
+        self.assertNotIn("c2", got)
+
+    def test_all_open_fallback_still_returns(self):
+        for cid in ("c1", "c2", "c3"):
+            for _ in range(3):
+                self.re.breaker.record_failure(cid, "e")
+        got = [c["id"] for c, _ in self.re.candidates_for("m")]
+        self.assertEqual(len(got), 3)  # 兜底：全部熔断时不至于无候选
+
+    def test_round_robin_rotates(self):
+        release(self.patches)
+        cfg = make_cfg(self.channels[:3])
+        cfg["settings"]["default_strategy"] = "round_robin"
+        p = inject(cfg)
+        try:
+            first = [c["id"] for c, _ in self.re.candidates_for("m")]
+            second = [c["id"] for c, _ in self.re.candidates_for("m")]
+            self.assertEqual(len(first), 3)
+            self.assertNotEqual(first, second)
+        finally:
+            release(p)
+
+    def test_weighted_returns_all(self):
+        release(self.patches)
+        cfg = make_cfg(self.channels[:3])
+        cfg["settings"]["default_strategy"] = "weighted"
+        p = inject(cfg)
+        try:
+            got = sorted(c["id"] for c, _ in self.re.candidates_for("m"))
+            self.assertEqual(got, ["c1", "c2", "c3"])  # 全量返回，仅顺序随机
+        finally:
+            release(p)
+
+    def test_unknown_model_no_candidates(self):
+        self.assertEqual(self.re.candidates_for("nope"), [])
+
+
+# ---------------------------------------------------------------- Key 鉴权
+
+class TestKeys(unittest.TestCase):
+    def setUp(self):
+        cfg = make_cfg(settings_over={"auth_required": True})
+        cfg["api_keys"] = [{"id": "k1", "name": "t", "key": "sk-zj-abc", "enabled": True},
+                           {"id": "k2", "name": "t2", "key": "sk-zj-off", "enabled": False}]
+        self.patches = inject(cfg)
+        from backend import keys as keys_mod
+        self.keys = keys_mod
+
+    def tearDown(self):
+        release(self.patches)
+
+    def test_valid_key(self):
+        self.assertTrue(self.keys.check_api_key("Bearer sk-zj-abc"))
+
+    def test_invalid_key(self):
+        self.assertFalse(self.keys.check_api_key("Bearer wrong"))
+
+    def test_disabled_key_rejected(self):
+        self.assertFalse(self.keys.check_api_key("Bearer sk-zj-off"))
+
+    def test_x_api_key_header(self):
+        self.assertTrue(self.keys.check_api_key(None, "sk-zj-abc"))
+
+    def test_auth_disabled_allows_any(self):
+        release(self.patches)
+        p = inject(make_cfg(settings_over={"auth_required": False}))
+        try:
+            self.assertTrue(self.keys.check_api_key(None))
+        finally:
+            release(p)
+
+    def test_generate_prefix(self):
+        self.assertTrue(self.keys.generate_key().startswith("sk-zj-"))
+
+
+# ---------------------------------------------------------------- 免费目录
+
+class TestFreeCatalog(unittest.TestCase):
+    def setUp(self):
+        self.patches = inject(make_cfg())
+        from backend import freecatalog
+        self.fc = freecatalog
+
+    def tearDown(self):
+        release(self.patches)
+
+    def test_builtin_count_and_fields(self):
+        es = self.fc.builtin_entries()
+        self.assertGreaterEqual(len(es), 15)
+        for e in es:
+            self.assertIn(e["kind"], ("tier", "limited", "keyless"))
+            self.assertIn("needs_key", e)
+
+    def test_add_custom_strict_requires_url(self):
+        with self.assertRaises(ValueError):
+            self.fc.add_custom(self.fc._ensure_sections and self._store(), {"name": "x", "models": ["m"]}, strict=True)
+
+    def _store(self):
+        from backend import store as store_mod
+        return store_mod.store
+
+    def test_add_custom_nonstrict_allows_empty_url(self):
+        e = self.fc.add_custom(self._store(), {"name": "仅信息", "quota": "限免"}, strict=False)
+        self.assertEqual(e["base_url"], "")
+
+    def test_update_custom(self):
+        st = self._store()
+        e = self.fc.add_custom(st, {"name": "A", "base_url": "http://a/v1", "models": ["m"]}, strict=False)
+        upd = self.fc.update_custom(st, e["id"], {"base_url": "http://b/v1", "models": ["m2"]})
+        self.assertEqual(upd["base_url"], "http://b/v1")
+        self.assertEqual(upd["models"], ["m2"])
+        self.assertIsNone(self.fc.update_custom(st, "nope", {}))
+
+    def test_remove_custom(self):
+        st = self._store()
+        e = self.fc.add_custom(st, {"name": "A", "base_url": "http://a/v1", "models": ["m"]}, strict=False)
+        self.assertTrue(self.fc.remove_custom(st, e["id"]))
+        self.assertFalse(self.fc.remove_custom(st, e["id"]))
+
+    def test_results_capped(self):
+        st = self._store()
+        for i in range(120):
+            self.fc.save_result(st, f"id{i}", {"ts": i})
+        self.assertLessEqual(len(st.config["free_results"]), 100)
+
+
+class TestFreesearch(unittest.TestCase):
+    def setUp(self):
+        self.patches = inject(make_cfg())
+        from backend import freesearch
+        self.fs = freesearch
+
+    def tearDown(self):
+        release(self.patches)
+
+    def test_parse_aihot_fixture(self):
+        fixture = os.path.join(ROOT, "tests", "fixtures", "aihot_page.html")
+        if not os.path.exists(fixture):
+            self.skipTest("fixture 不存在")
+        items = self.fs.parse_aihot_html(open(fixture, encoding="utf-8").read())
+        self.assertGreaterEqual(len(items), 60)
+        kinds = {it["kind"] for it in items}
+        self.assertIn("points", kinds)
+        self.assertIn("tier", kinds)
+        self.assertTrue(any(it["signup"] for it in items))
+
+    def test_parse_catalog_json_wrapper(self):
+        obj = {"services": [{"name": "X", "base_url": "http://x/v1", "models": ["m"], "needs_key": False}]}
+        items = self.fs.parse_catalog_json(obj)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["kind"], "tier")
+        self.assertFalse(items[0]["needs_key"])
+
+    def test_parse_catalog_json_bare_list(self):
+        items = self.fs.parse_catalog_json([{"name": "Y"}])
+        self.assertEqual(items[0]["name"], "Y")
+
+    def test_dedupe_by_brand_token(self):
+        existing = [{"name": "硅基流动 SiliconFlow", "id": "free_siliconflow"}]
+        items = [{"name": "硅基流动全新活动上线"}, {"name": "毫不相关的东西"}]
+        self.fs.annotate_duplicates(items, existing)
+        self.assertEqual(items[0]["existing"], "硅基流动 SiliconFlow")
+        self.assertEqual(items[1]["existing"], "")
+
+    def test_classify_points(self):
+        self.assertEqual(self.fs._classify("TRAE 每天签到领 100 积分"), "points")
+        self.assertEqual(self.fs._classify("某模型限时免费开放"), "limited")
+
+
+# ---------------------------------------------------------------- 免费判定 / 请求摘要
+
+class TestIsFreeEntry(unittest.TestCase):
+    def setUp(self):
+        from backend import upstream
+        self.u = upstream
+
+    def test_openrouter_pricing_zero(self):
+        m = {"id": "a:free", "pricing": {"prompt": "0", "completion": "0"}}
+        self.assertIs(self.u._is_free_entry(m), True)
+
+    def test_pricing_paid(self):
+        m = {"id": "gpt", "pricing": {"prompt": "0.001", "completion": "0.002"}}
+        self.assertIs(self.u._is_free_entry(m), False)
+
+    def test_no_pricing_unknown(self):
+        self.assertIsNone(self.u._is_free_entry({"id": "some-model"}))
+
+    def test_free_in_id(self):
+        self.assertIs(self.u._is_free_entry({"id": "x-free-tier"}), True)
+
+
+class TestSummarize(unittest.TestCase):
+    def test_basic(self):
+        from backend.server import _summarize_request
+        s = _summarize_request({"messages": [{"role": "user", "content": "你好"}]})
+        self.assertIn("1 条消息", s)
+        self.assertIn("你好", s)
+
+    def test_multimodal_content(self):
+        from backend.server import _summarize_request
+        s = _summarize_request({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "看这张图"}]},
+            {"role": "assistant", "content": "好"},
+            {"role": "user", "content": [{"type": "text", "text": "里面有什么"}]},
+        ]})
+        self.assertIn("里面有什么", s)
+
+    def test_truncated(self):
+        from backend.server import _summarize_request
+        s = _summarize_request({"messages": [{"role": "user", "content": "长" * 500}]})
+        self.assertLessEqual(len(s), 180)
+
+
+# ---------------------------------------------------------------- Store
+
+class TestStore(unittest.TestCase):
+    def setUp(self):
+        import importlib
+        from backend import store as store_mod
+        self.sm = importlib.reload(store_mod)  # 用临时数据目录重新初始化
+
+    def test_settings_defaults_merged(self):
+        self.assertIn("onboarded", self.sm.get_store().settings)
+        self.assertIn("free_sources", self.sm.get_store().settings)
+
+    def test_timeseries_points(self):
+        ts = self.sm.get_store().timeseries(24)
+        self.assertEqual(len(ts), 24)
+
+    def test_today_stats(self):
+        s = self.sm.get_store().today_stats()
+        self.assertIn("total", s)
+
+
+class TestCrypto(unittest.TestCase):
+    def test_roundtrip_same_machine(self):
+        from backend import crypto
+        plain = "sk-secret-key-123"
+        enc = crypto.protect(plain)
+        self.assertTrue(crypto.is_encrypted(enc))
+        self.assertNotEqual(enc, plain)
+        self.assertEqual(crypto.unprotect(enc), plain)
+
+    def test_plain_passthrough(self):
+        from backend import crypto
+        self.assertEqual(crypto.unprotect("sk-plain"), "sk-plain")
+        self.assertFalse(crypto.is_encrypted("sk-plain"))
+
+    def test_empty(self):
+        from backend import crypto
+        self.assertEqual(crypto.protect(""), "")
+
+
+class TestBalanceParse(unittest.TestCase):
+    def setUp(self):
+        from backend import balance
+        self.b = balance
+
+    def test_detect_openrouter(self):
+        self.assertEqual(self.b.detect_provider("https://openrouter.ai/api/v1", ""), "openrouter")
+
+    def test_detect_deepseek_by_preset(self):
+        self.assertEqual(self.b.detect_provider("http://127.0.0.1:1/v1", "deepseek"), "deepseek")
+
+    def test_detect_siliconflow(self):
+        self.assertEqual(self.b.detect_provider("https://api.siliconflow.cn/v1", ""), "siliconflow")
+
+    def test_unsupported(self):
+        self.assertIsNone(self.b.detect_provider("https://example.com/v1", "custom"))
+
+    def test_parse_openrouter(self):
+        r = self.b._parse_openrouter({"data": {"usage": 1.5, "limit_remaining": 8.5, "is_free_tier": False}})
+        self.assertTrue(r["ok"])
+        self.assertIn("$8.5", r["text"])
+
+    def test_parse_deepseek(self):
+        r = self.b._parse_deepseek({"balance_infos": [{"currency": "CNY", "total_balance": "28.66"}]})
+        self.assertTrue(r["ok"])
+        self.assertIn("28.66", r["text"])
+
+    def test_parse_siliconflow(self):
+        r = self.b._parse_siliconflow({"data": {"balance": "8.88", "totalBalance": "108.88"}})
+        self.assertTrue(r["ok"])
+        self.assertIn("8.88", r["text"])
+
+
+class TestKeySequence(unittest.TestCase):
+    def test_sequence_rotation(self):
+        # 直接验证 server 层轮换助手
+        import os, tempfile
+        os.environ.setdefault("ZHUANJIA_DATA_DIR", tempfile.mkdtemp(prefix="sr_ks_"))
+        from backend import server, store as store_mod
+        ch = {"id": "c9", "api_key": "dpapi:fake", "api_keys": ["dpapi:fake1", "dpapi:fake2"]}
+        fake = type("F", (), {})
+        fake.config = {"channels": []}
+        fake.settings = {}
+        fake.channel_keys = lambda c: ["k1", "k2"]  # 解密结果
+        p1 = mock.patch.object(store_mod, "store", fake)
+        p2 = mock.patch.object(store_mod, "get_store", lambda: fake)
+        p1.start(); p2.start()
+        try:
+            seq = server._channel_key_sequence(fake, ch)
+            self.assertEqual(len(seq), 2)
+            nxt = server._channel_key_sequence(fake, ch)  # 无成功标记时序列稳定
+            self.assertEqual(seq, nxt)
+            server._mark_key_success(fake, ch, seq[1])  # 成功第 2 把 → 下次从它开始
+            seq2 = server._channel_key_sequence(fake, ch)
+            self.assertEqual(seq2[0], seq[1])
+        finally:
+            p1.stop(); p2.stop()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

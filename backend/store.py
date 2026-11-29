@@ -1,0 +1,398 @@
+# -*- coding: utf-8 -*-
+"""配置持久化(JSON) + 请求日志/统计(SQLite)。"""
+import json
+import os
+import secrets
+import sqlite3
+import sys
+import threading
+import time
+
+LOCK = threading.RLock()
+
+# ---------------------------------------------------------------- 数据目录
+
+
+def app_dir() -> str:
+    """打包后取 exe 所在目录，开发态取 backend/.."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _find_portable_root() -> str | None:
+    """向上查找 portable 标志文件，找到后返回其所在目录作为便携根目录。
+
+    查找顺序：exe 所在目录 → 上一级（支持 Program/ 子目录布局）。
+    """
+    if not getattr(sys, "frozen", False):
+        return None
+    here = os.path.dirname(sys.executable)
+    for candidate in (here, os.path.dirname(here)):
+        flag = os.path.join(candidate, "portable")
+        if os.path.isfile(flag) or os.path.isdir(flag):
+            return candidate
+    return None
+
+
+def data_dir() -> str:
+    """数据目录优先级：
+    1. ZHUANJIA_DATA_DIR 环境变量
+    2. portable 标志激活的便携模式 → {portable_root}/Data/
+    3. 旧版兼容：exe 旁 data/ 目录存在
+    4. 最后回退到 %APPDATA%/ZhuanJia
+    """
+    env = os.environ.get("ZHUANJIA_DATA_DIR") or os.environ.get("SMARTROUTE_DATA_DIR")
+    if env:
+        os.makedirs(env, exist_ok=True)
+        return env
+
+    # portable 文件标志检测（新便携模式）
+    portable_root = _find_portable_root()
+    if portable_root:
+        path = os.path.join(portable_root, "Data")
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    if getattr(sys, "frozen", False):
+        # 旧版兼容：exe 名含 portable 或 exe 旁有 data/ 目录
+        portable = os.path.join(app_dir(), "data")
+        exe_name = os.path.basename(sys.executable).lower()
+        if "portable" in exe_name:
+            os.makedirs(portable, exist_ok=True)
+            return portable
+        if os.path.isdir(portable):
+            return portable
+
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    path = os.path.join(base, "ZhuanJia")
+    os.makedirs(path, exist_ok=True)
+    _migrate_legacy(base, path)
+    return path
+
+
+def _migrate_legacy(base: str, new_path: str) -> None:
+    """旧版（SmartRoute）配置迁移到 ZhuanJia：仅首次，且新目录为空时执行。"""
+    old_path = os.path.join(base, "SmartRoute")
+    old_cfg = os.path.join(old_path, "config.json")
+    new_cfg = os.path.join(new_path, "config.json")
+    if os.path.isfile(old_cfg) and not os.path.isfile(new_cfg):
+        try:
+            import shutil
+            for fn in ("config.json", "logs.db"):
+                src = os.path.join(old_path, fn)
+                if os.path.isfile(src):
+                    shutil.copy2(src, os.path.join(new_path, fn))
+        except OSError:
+            pass  # 迁移失败不影响启动
+
+
+def resource_dir() -> str:
+    """静态资源（dashboard）目录：兼容 PyInstaller onefile/onedir 与源码运行。"""
+    if getattr(sys, "frozen", False):
+        base = getattr(sys, "_MEIPASS", None) or os.path.dirname(sys.executable)
+        cand = os.path.join(base, "dashboard")
+        if os.path.isdir(cand):
+            return cand
+        return os.path.join(app_dir(), "dashboard")
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dashboard")
+
+
+def logs_dir() -> str:
+    path = os.path.join(data_dir(), "logs")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def config_path() -> str:
+    return os.path.join(data_dir(), "config.json")
+
+
+# ---------------------------------------------------------------- 默认配置
+
+DEFAULT_SETTINGS = {
+    "port": 20128,
+    "host": "127.0.0.1",
+    "auth_required": True,
+    "admin_password": "",
+    "default_strategy": "priority",  # priority | round_robin | weighted
+    "timeout_seconds": 120,
+    "connect_timeout": 10,
+    "cooldown_failures": 3,
+    "cooldown_seconds": 60,
+    "autostart": False,
+    "tray_on_close": False,  # 关闭主窗口时驻留托盘（默认直接退出）
+    "free_sources": ["https://aihot.news/free-tokens"],  # 免费资源检索源
+    "onboarded": False,  # 是否已完成首次引导向导
+}
+
+
+def _default_config() -> dict:
+    from . import keys as keys_mod
+    return {
+        "settings": dict(DEFAULT_SETTINGS),
+        "channels": [],
+        "aliases": [],
+        "api_keys": [
+            {
+                "id": "k_" + secrets.token_hex(4),
+                "name": "默认密钥",
+                "key": keys_mod.generate_key(),
+                "enabled": True,
+                "created_at": int(time.time()),
+            }
+        ],
+    }
+
+
+class Store:
+    def __init__(self):
+        self.config_path = config_path()
+        self.config = self._load()
+        self._init_db()
+
+    # ---- 渠道密钥（DPAPI 加密存储） ----
+    @staticmethod
+    def channel_keys(channel: dict) -> list[str]:
+        """渠道的全部解密 Key（按轮换顺序）。兼容旧单 Key 字段。"""
+        from . import crypto
+        raw = channel.get("api_keys")
+        if not raw:
+            raw = [channel["api_key"]] if channel.get("api_key") else []
+        return [crypto.unprotect(v) for v in raw if v]
+
+    # ---- 配置 ----
+    def _load(self) -> dict:
+        try:
+            with open(self.config_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+        except Exception:
+            cfg = _default_config()
+        # 合并缺失的默认设置
+        cfg.setdefault("settings", {})
+        for k, v in DEFAULT_SETTINGS.items():
+            cfg["settings"].setdefault(k, v)
+        for section in ("channels", "aliases", "api_keys"):
+            cfg.setdefault(section, [])
+        if not cfg["api_keys"]:
+            cfg["api_keys"] = _default_config()["api_keys"]
+        self._migrate_keys(cfg)
+        self._save(cfg)
+        return cfg
+
+    @staticmethod
+    def _migrate_keys(cfg: dict) -> None:
+        """一次性迁移：明文渠道 Key → DPAPI 加密；单 Key 字段 → api_keys 列表（Key 池）。"""
+        from . import crypto
+        changed = False
+        for ch in cfg.get("channels", []):
+            keys = [k for k in ([ch.get("api_key")] if ch.get("api_key") else [])
+                    + [k for k in (ch.get("api_keys") or []) if k] if k]
+            seen = set()
+            enc = []
+            for k in keys:
+                ek = crypto.protect(k)
+                if ek not in seen:
+                    seen.add(ek)
+                    enc.append(ek)
+            if not enc:
+                continue
+            if ch.get("api_keys") != enc:
+                ch["api_keys"] = enc
+                ch["api_key"] = enc[0]
+                changed = True
+
+    def _save(self, cfg=None):
+        cfg = cfg or self.config
+        tmp = self.config_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, self.config_path)
+
+    def save(self):
+        with LOCK:
+            self._save()
+
+    @property
+    def settings(self) -> dict:
+        return self.config["settings"]
+
+    def update_settings(self, patch: dict):
+        with LOCK:
+            for k in DEFAULT_SETTINGS:
+                if k in patch:
+                    self.settings[k] = patch[k]
+            self._save()
+
+    # ---- SQLite 日志 ----
+    def _init_db(self):
+        self.db_path = os.path.join(data_dir(), "logs.db")
+        con = sqlite3.connect(self.db_path)
+        con.execute(
+            """CREATE TABLE IF NOT EXISTS requests(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                channel_id TEXT, channel_name TEXT,
+                model TEXT, alias TEXT,
+                status TEXT, status_code INTEGER,
+                latency_ms INTEGER, stream INTEGER DEFAULT 0,
+                prompt_tokens INTEGER DEFAULT 0,
+                completion_tokens INTEGER DEFAULT 0,
+                total_tokens INTEGER DEFAULT 0,
+                error TEXT, client_ip TEXT
+            )"""
+        )
+        # 旧库迁移：补加详情列（已存在则忽略）
+        for col, ddl in (("req_summary", "TEXT"), ("route_note", "TEXT")):
+            try:
+                con.execute(f"ALTER TABLE requests ADD COLUMN {col} {ddl}")
+            except sqlite3.OperationalError:
+                pass
+        con.execute("CREATE INDEX IF NOT EXISTS idx_req_ts ON requests(ts)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_req_channel ON requests(channel_id)")
+        con.commit()
+        con.close()
+
+    def log_request(self, **kw):
+        try:
+            con = sqlite3.connect(self.db_path, timeout=5)
+            con.execute(
+                """INSERT INTO requests(ts, channel_id, channel_name, model, alias, status,
+                   status_code, latency_ms, stream, prompt_tokens, completion_tokens,
+                   total_tokens, error, client_ip, req_summary, route_note)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    time.time(),
+                    kw.get("channel_id"),
+                    kw.get("channel_name"),
+                    kw.get("model"),
+                    kw.get("alias"),
+                    kw.get("status", "success"),
+                    kw.get("status_code"),
+                    kw.get("latency_ms", 0),
+                    1 if kw.get("stream") else 0,
+                    kw.get("prompt_tokens", 0),
+                    kw.get("completion_tokens", 0),
+                    kw.get("total_tokens", 0),
+                    kw.get("error"),
+                    kw.get("client_ip"),
+                    kw.get("req_summary"),
+                    kw.get("route_note"),
+                ),
+            )
+            con.commit()
+            con.close()
+        except sqlite3.Error:
+            pass  # 日志失败不影响主流程
+
+    def today_stats(self):
+        """主窗口微缩仪表用：今日请求数/成功率/启用渠道数/熔断数由调用方补充。"""
+        con = sqlite3.connect(self.db_path, timeout=5)
+        start = time.time() - (time.time() % 86400)  # UTC 当日零点近似
+        cur = con.execute(
+            """SELECT COUNT(*), COALESCE(SUM(CASE WHEN status='success' THEN 1 ELSE 0 END),0)
+               FROM requests WHERE ts >= ?""",
+            (start,),
+        )
+        total, ok = cur.fetchone()
+        con.close()
+        return {"total": total or 0, "success": ok or 0}
+
+    def query_logs(self, limit=50, offset=0, status=None, channel_id=None, model=None, q=None):
+        where, args = ["1=1"], []
+        if status in ("success", "error"):
+            where.append("status=?")
+            args.append(status)
+        if channel_id:
+            where.append("channel_id=?")
+            args.append(channel_id)
+        if model:
+            where.append("(model LIKE ? OR alias LIKE ?)")
+            args += [f"%{model}%", f"%{model}%"]
+        if q:
+            where.append("(error LIKE ? OR model LIKE ? OR channel_name LIKE ?)")
+            args += [f"%{q}%"] * 3
+        sql = "SELECT * FROM requests WHERE " + " AND ".join(where)
+        con = sqlite3.connect(self.db_path, timeout=5)
+        con.row_factory = sqlite3.Row
+        total = con.execute(f"SELECT COUNT(*) FROM ({sql})", args).fetchone()[0]
+        rows = con.execute(sql + " ORDER BY id DESC LIMIT ? OFFSET ?", args + [limit, offset]).fetchall()
+        con.close()
+        return total, [dict(r) for r in rows]
+
+    def clear_logs(self):
+        con = sqlite3.connect(self.db_path, timeout=5)
+        con.execute("DELETE FROM requests")
+        con.commit()
+        con.close()
+
+    def stats_summary(self, hours=24):
+        since = time.time() - hours * 3600
+        con = sqlite3.connect(self.db_path, timeout=5)
+        cur = con.execute(
+            """SELECT COUNT(*),
+                      SUM(CASE WHEN status='success' THEN 1 ELSE 0 END),
+                      COALESCE(SUM(total_tokens),0),
+                      COALESCE(AVG(CASE WHEN status='success' THEN latency_ms END),0)
+               FROM requests WHERE ts >= ?""",
+            (since,),
+        )
+        total, ok, tokens, avg_lat = cur.fetchone()
+        chans = con.execute(
+            """SELECT channel_name, COUNT(*) c,
+                      SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) ok,
+                      COALESCE(SUM(total_tokens),0) tokens,
+                      COALESCE(AVG(CASE WHEN status='success' THEN latency_ms END),0) lat
+               FROM requests WHERE ts >= ? GROUP BY channel_name ORDER BY c DESC LIMIT 12""",
+            (since,),
+        ).fetchall()
+        con.close()
+        return {
+            "total": total or 0,
+            "success": ok or 0,
+            "error": (total or 0) - (ok or 0),
+            "tokens": tokens or 0,
+            "avg_latency_ms": round(avg_lat or 0),
+            "channels": [
+                {
+                    "name": r[0] or "(未知)",
+                    "total": r[1],
+                    "success": r[2],
+                    "tokens": r[3],
+                    "avg_latency_ms": round(r[4] or 0),
+                }
+                for r in chans
+            ],
+        }
+
+    def timeseries(self, hours=24):
+        """按小时聚合请求数，返回最近 hours 个点。"""
+        since = time.time() - hours * 3600
+        con = sqlite3.connect(self.db_path, timeout=5)
+        rows = con.execute(
+            """SELECT (CAST(ts/3600 AS INTEGER)*3600) h,
+                      SUM(CASE WHEN status='success' THEN 1 ELSE 0 END),
+                      SUM(CASE WHEN status!='success' THEN 1 ELSE 0 END)
+               FROM requests WHERE ts >= ? GROUP BY h ORDER BY h""",
+            (since,),
+        ).fetchall()
+        con.close()
+        buckets = {r[0]: (r[1] or 0, r[2] or 0) for r in rows}
+        out = []
+        now_h = int(time.time() // 3600) * 3600
+        for i in range(hours - 1, -1, -1):
+            h = now_h - i * 3600
+            ok, err = buckets.get(h, (0, 0))
+            out.append({"ts": h, "success": ok, "error": err})
+        return out
+
+
+# 全局单例（server 启动时赋值）
+store: Store | None = None
+
+
+def get_store() -> Store:
+    global store
+    if store is None:
+        store = Store()
+    return store

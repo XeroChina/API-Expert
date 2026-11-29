@@ -1,0 +1,26 @@
+# 构建产物
+dist/
+build/
+*.egg-info/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.env
+
+# PyInstaller 产物
+build_exe.ps1.bat
+
+# 本地测试数据
+.demo-data/
+docs/ux_run.log
+docs/ux/backup_test.json
+
+# 个人数据（万一误放）
+*.db
+
+# 便携版运行时目录（用户数据）
+Program/
+Data/
+portable

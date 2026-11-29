@@ -1,0 +1,1155 @@
+# -*- coding: utf-8 -*-
+"""FastAPI 服务：/v1/* 聚合代理 + /admin/api/* 管理接口 + 本地面板。"""
+import hashlib
+import json
+import os
+import secrets
+import time
+import urllib.parse
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import APP_NAME, __version__
+from . import keys as keys_mod
+from . import store as store_mod
+from . import upstream
+from . import freecatalog
+from . import freesearch
+from . import balance as balance_mod
+from .presets import PRESETS
+from .router_engine import UpstreamError, breaker, candidates_for, candidates_overview
+
+app = FastAPI(title=APP_NAME, version=__version__, docs_url=None, redoc_url=None)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["X-Route-Channel", "X-Route-Latency"],
+)
+
+# ------------------------------------------------------- 管理端鉴权
+
+_admin_token: str | None = None
+_admin_token_issued: float = 0.0
+_ADMIN_TOKEN_TTL = 12 * 3600  # 管理令牌 12 小时过期
+_LOGIN_MAX_FAILS = 5          # 连续失败次数上限
+_LOGIN_LOCK_SECONDS = 60      # 锁定时长
+_login_fails: dict[str, list] = {}  # ip -> [连续失败次数, 锁定截止时间]
+_runtime_port: int | None = None  # 实际监听端口（可被 --port 覆盖）
+
+
+def set_runtime_port(port: int):
+    global _runtime_port
+    _runtime_port = port
+
+
+def _issue_admin_token() -> str:
+    global _admin_token, _admin_token_issued
+    st = store_mod.get_store()
+    pwd = st.settings.get("admin_password") or ""
+    _admin_token = hashlib.sha256(f"{pwd}:{secrets.token_hex(8)}".encode()).hexdigest()
+    _admin_token_issued = time.time()
+    return _admin_token
+
+
+def admin_token() -> str:
+    global _admin_token, _admin_token_issued
+    if _admin_token is None or time.time() - _admin_token_issued > _ADMIN_TOKEN_TTL:
+        _issue_admin_token()
+    return _admin_token
+
+
+def _check_admin(request: Request) -> bool:
+    st = store_mod.get_store()
+    if not st.settings.get("admin_password"):
+        return True  # 未设置密码时面板开放（默认仅监听 127.0.0.1）
+    supplied = request.headers.get("X-Admin-Token") or ""
+    if time.time() - _admin_token_issued > _ADMIN_TOKEN_TTL:
+        return False
+    return hmac.compare_digest(supplied, admin_token())
+
+
+def _admin_guard(request: Request):
+    if not _check_admin(request):
+        return JSONResponse({"detail": "管理口令无效"}, status_code=401)
+    return None
+
+
+@app.on_event("startup")
+async def _startup():
+    store_mod.get_store()
+    admin_token()
+
+
+@app.on_event("shutdown")
+async def _shutdown():
+    await upstream.close_client()
+
+
+# ------------------------------------------------------- /v1 聚合端点
+
+
+def _err_response(message: str, status: int = 502):
+    return JSONResponse({"error": {"message": message, "type": "gateway_error", "code": status}}, status_code=status)
+
+
+def _channel_header(channel_name: str) -> str:
+    """HTTP 头仅允许 latin-1，中文渠道名需 URL 编码。"""
+    return urllib.parse.quote(str(channel_name))
+
+
+async def _verify_client_key(request: Request):
+    if not keys_mod.check_api_key(request.headers.get("authorization"), request.headers.get("x-api-key")):
+        return _err_response("API Key 无效或缺失。可在管理面板「API Keys」中生成。", 401)
+    return None
+
+
+@app.get("/health")
+async def health():
+    st = store_mod.get_store()
+    return {"status": "ok", "app": APP_NAME, "version": __version__,
+            "port": _runtime_port or st.settings["port"]}
+
+
+@app.get("/v1/models")
+async def list_models(request: Request):
+    deny = await _verify_client_key(request)
+    if deny:
+        return deny
+    st = store_mod.get_store()
+    seen, out = set(), []
+    for ch in st.config["channels"]:
+        if not ch.get("enabled", True):
+            continue
+        for m in ch.get("models", []):
+            if m not in seen:
+                seen.add(m)
+                out.append({"id": m, "object": "model", "owned_by": ch.get("name", "channel")})
+    for a in st.config["aliases"]:
+        if a.get("enabled", True) and a.get("alias") and a["alias"] not in seen:
+            seen.add(a["alias"])
+            out.append({"id": a["alias"], "object": "model", "owned_by": "smartroute-alias"})
+    out.append({"id": "auto", "object": "model", "owned_by": "smartroute"})
+    return {"object": "list", "data": out}
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(request: Request):
+    deny = await _verify_client_key(request)
+    if deny:
+        return deny
+    st = store_mod.get_store()
+    try:
+        payload = await request.json()
+    except Exception:
+        return _err_response("请求体不是合法 JSON", 400)
+    model = payload.get("model") or ""
+    if not model:
+        return _err_response("缺少 model 字段", 400)
+    if model == "auto" and not candidates_for("auto"):
+        return _err_response("没有可用的启用渠道，请先在管理面板添加渠道", 400)
+    stream = bool(payload.get("stream"))
+    client_ip = request.client.host if request.client else ""
+    t0 = time.time()
+
+    if stream:
+        return await _chat_stream(request, payload, model, client_ip, t0)
+    return await _chat_once(payload, model, client_ip, t0)
+
+
+async def _pick_candidate_payload(payload: dict, channel, target_model) -> dict:
+    body = dict(payload)
+    body["model"] = target_model
+    return body
+
+
+def _extract_usage(data: dict) -> dict:
+    u = data.get("usage") or {}
+    return {
+        "prompt_tokens": u.get("prompt_tokens", 0) or 0,
+        "completion_tokens": u.get("completion_tokens", 0) or 0,
+        "total_tokens": u.get("total_tokens", 0) or (u.get("prompt_tokens", 0) or 0) + (u.get("completion_tokens", 0) or 0),
+    }
+
+
+def _summarize_request(payload: dict) -> str:
+    """日志详情用：消息数 + 最后一条用户消息摘要（截断）。"""
+    msgs = payload.get("messages") or []
+    last_user = ""
+    for m in reversed(msgs):
+        if isinstance(m, dict) and m.get("role") == "user":
+            c = m.get("content") or ""
+            if isinstance(c, list):  # 多模态内容数组
+                c = " ".join(str(p.get("text", "")) for p in c if isinstance(p, dict))
+            last_user = str(c)
+            break
+    return f"{len(msgs)} 条消息 · 最后: {last_user[:150]}"
+
+
+# ---- Key 池轮换 ----
+_key_cursor: dict[str, int] = {}  # channel_id -> 上次成功 Key 的下标
+
+
+def _channel_key_sequence(st, channel: dict) -> list[str]:
+    """该渠道本轮尝试的 Key 序列（从上次成功处轮换起）。"""
+    keys = st.channel_keys(channel)
+    if len(keys) <= 1:
+        return keys
+    i = _key_cursor.get(channel["id"], 0) % len(keys)
+    return keys[i:] + keys[:i]
+
+
+def _mark_key_success(st, channel: dict, key: str):
+    keys = st.channel_keys(channel)
+    if key in keys:
+        _key_cursor[channel["id"]] = keys.index(key)
+
+
+def _with_key(channel: dict, key: str | None) -> dict:
+    ch = dict(channel)
+    if key:
+        ch["api_key"] = key
+    return ch
+
+
+async def _chat_once(payload, model, client_ip, t0):
+    errors = []
+    route_steps = []
+    candidates = candidates_for(model)
+    if not candidates:
+        return _err_response(f"模型「{model}」没有可路由的渠道，请在面板添加渠道或配置路由规则", 404)
+    st = store_mod.get_store()
+    for idx, (channel, target_model) in enumerate(candidates, 1):
+        body = await _pick_candidate_payload(payload, channel, target_model)
+        key_seq = _channel_key_sequence(st, channel)
+        data = None
+        latency_ms = 0
+        used_key = None
+        for k_i, key in enumerate(key_seq or [None]):
+            try:
+                data, latency_ms = await upstream.chat_once(_with_key(channel, key), body)
+                used_key = key
+                break
+            except UpstreamError as e:
+                # 认证/限流类错误且还有下一把 Key → 同渠道换 Key 重试
+                if e.status_code in (401, 403, 429) and k_i < len(key_seq) - 1:
+                    route_steps.append(f"候选{idx} {channel['name']} Key#{k_i + 1} 失败({e.status_code})，换下一把")
+                    continue
+                breaker.record_failure(channel["id"], str(e))
+                errors.append(str(e))
+                route_steps.append(f"候选{idx} {channel['name']} 失败({e.status_code or '异常'})")
+                data = None
+                break
+        if data is None:
+            continue
+        breaker.record_success(channel["id"])
+        _mark_key_success(st, channel, used_key or "")
+        route_steps.append(f"候选{idx} {channel['name']} 成功")
+        usage = _extract_usage(data)
+        st.log_request(
+            channel_id=channel["id"], channel_name=channel["name"], model=model,
+            alias=model, status="success", status_code=200, latency_ms=latency_ms,
+            client_ip=client_ip, req_summary=_summarize_request(payload),
+            route_note="；".join(route_steps) + ("" if idx == 1 else "（降级）"),
+            **usage,
+        )
+        headers = {"X-Route-Channel": _channel_header(channel["name"]), "X-Route-Latency": str(latency_ms)}
+        return JSONResponse(data, headers=headers)
+    latency_ms = int((time.time() - t0) * 1000)
+    st.log_request(channel_id=None, channel_name="(全部候选失败)", model=model, status="error",
+                   latency_ms=latency_ms, error="; ".join(errors)[:1000], client_ip=client_ip,
+                   req_summary=_summarize_request(payload),
+                   route_note="；".join(route_steps) or "无候选")
+    return _err_response("所有候选渠道均失败：" + ("; ".join(errors) or "未知错误"))
+
+
+async def _chat_stream(request: Request, payload, model, client_ip, t0):
+    candidates = candidates_for(model)
+    if not candidates:
+        return _err_response(f"模型「{model}」没有可路由的渠道", 404)
+
+    async def gen():
+        errors = []
+        route_steps = []
+        req_summary = _summarize_request(payload)
+        st = store_mod.get_store()
+        for idx, (channel, target_model) in enumerate(candidates, 1):
+            body = await _pick_candidate_payload(payload, channel, target_model)
+            key_seq = _channel_key_sequence(st, channel)
+            resp = None
+            used_key = None
+            for k_i, key in enumerate(key_seq or [None]):
+                try:
+                    resp = await upstream.chat_stream(_with_key(channel, key), body)
+                    used_key = key
+                    break
+                except UpstreamError as e:
+                    if e.status_code in (401, 403, 429) and k_i < len(key_seq) - 1:
+                        route_steps.append(f"候选{idx} {channel['name']} Key#{k_i + 1} 失败({e.status_code})，换下一把")
+                        continue
+                    breaker.record_failure(channel["id"], str(e))
+                    errors.append(str(e))
+                    route_steps.append(f"候选{idx} {channel['name']} 失败({e.status_code or '异常'})")
+                    resp = None
+                    break
+            if resp is None:
+                continue
+            breaker.record_success(channel["id"])
+            route_steps.append(f"候选{idx} {channel['name']} 成功")
+            tee = upstream.StreamTee(resp)
+            started = False
+            try:
+                # SSE 注释行携带实际渠道名，客户端解析器会忽略，便于核对路由
+                yield f": channel={channel['name']} model={target_model}\n\n".encode("utf-8")
+                async for chunk in tee.iter_sse():
+                    started = True
+                    yield chunk
+            except Exception as e:  # 流中断
+                err_txt = f"[{channel['name']}] 流中断: {type(e).__name__}"
+                if started:
+                    st.log_request(channel_id=channel["id"], channel_name=channel["name"], model=model,
+                                   status="error", latency_ms=int((time.time() - t0) * 1000),
+                                   stream=True, error=err_txt, client_ip=client_ip,
+                                   req_summary=req_summary, route_note="；".join(route_steps))
+                    yield b'data: {"error": {"message": "\u4e0a\u6e38\u6d41\u5f0f\u54cd\u5e94\u4e2d\u65ad"}}\n\n'
+                    yield b"data: [DONE]\n\n"
+                    return
+                breaker.record_failure(channel["id"], err_txt)
+                errors.append(err_txt)
+                route_steps.append(f"候选{idx} {channel['name']} 流未开始即中断")
+                continue
+            usage = tee.usage or tee._estimated_usage()
+            pt = usage.get("prompt_tokens", 0) or 0
+            ct = usage.get("completion_tokens", 0) or 0
+            _mark_key_success(st, channel, used_key or "")
+            st.log_request(channel_id=channel["id"], channel_name=channel["name"], model=model,
+                           status="success", status_code=200, latency_ms=int((time.time() - t0) * 1000),
+                           stream=True, prompt_tokens=pt, completion_tokens=ct,
+                           total_tokens=usage.get("total_tokens", pt + ct), client_ip=client_ip,
+                           req_summary=req_summary,
+                           route_note="；".join(route_steps) + ("" if idx == 1 else "（降级）"))
+            return
+        # 全部候选失败
+        st.log_request(channel_name="(全部候选失败)", model=model, status="error",
+                       latency_ms=int((time.time() - t0) * 1000), stream=True,
+                       error="; ".join(errors)[:1000], client_ip=client_ip,
+                       req_summary=req_summary, route_note="；".join(route_steps) or "无候选")
+        msg = "所有候选渠道均失败：" + ("; ".join(errors) or "未知错误")
+        yield ('data: {"error": {"message": ' + json.dumps(msg, ensure_ascii=False) + '}}\n\n').encode("utf-8")
+        yield b"data: [DONE]\n\n"
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.post("/v1/embeddings")
+async def embeddings(request: Request):
+    deny = await _verify_client_key(request)
+    if deny:
+        return deny
+    try:
+        payload = await request.json()
+    except Exception:
+        return _err_response("请求体不是合法 JSON", 400)
+    model = payload.get("model") or ""
+    candidates = candidates_for(model)
+    if not candidates:
+        return _err_response(f"模型「{model}」没有可路由的渠道", 404)
+    errors = []
+    for channel, target_model in candidates:
+        body = dict(payload)
+        body["model"] = target_model
+        try:
+            data = await upstream.embeddings_once(channel, body)
+        except UpstreamError as e:
+            breaker.record_failure(channel["id"], str(e))
+            errors.append(str(e))
+            continue
+        breaker.record_success(channel["id"])
+        store_mod.get_store().log_request(channel_id=channel["id"], channel_name=channel["name"],
+                                          model=model, status="success", status_code=200,
+                                          latency_ms=0, client_ip=request.client.host if request.client else "")
+        return JSONResponse(data, headers={"X-Route-Channel": _channel_header(channel["name"])})
+    return _err_response("所有候选渠道均失败：" + "; ".join(errors))
+
+
+# ------------------------------------------------------- /admin 管理接口
+
+@app.post("/admin/api/auth")
+async def admin_login(request: Request):
+    """面板登录：连续失败 5 次锁定 60 秒（按来源 IP）。"""
+    ip = request.client.host if request.client else "unknown"
+    rec = _login_fails.get(ip, [0, 0.0])
+    now = time.time()
+    if rec[1] > now:
+        return JSONResponse({"detail": f"尝试过多，已锁定 {int(rec[1] - now) + 1} 秒"}, status_code=429)
+    body = await request.json()
+    st = store_mod.get_store()
+    pwd = st.settings.get("admin_password") or ""
+    if not pwd:
+        rec[0] = 0
+        return {"token": admin_token(), "required": False}
+    supplied = str(body.get("password") or "")
+    if supplied and hmac.compare_digest(supplied, pwd):
+        rec[0] = 0
+        _login_fails[ip] = rec
+        return {"token": admin_token(), "required": True}
+    rec[0] += 1
+    if rec[0] >= _LOGIN_MAX_FAILS:
+        rec[0] = 0
+        rec[1] = now + _LOGIN_LOCK_SECONDS
+    _login_fails[ip] = rec
+    return JSONResponse({"detail": "密码错误"}, status_code=401)
+
+
+@app.get("/admin/api/overview")
+async def overview(request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    s = st.stats_summary(24)
+    s["port"] = st.settings["port"]
+    s["timeseries"] = st.timeseries(24)
+    chans = st.config["channels"]
+    s["channel_count"] = len(chans)
+    s["enabled_count"] = sum(1 for c in chans if c.get("enabled", True))
+    s["alias_count"] = len(st.config["aliases"])
+    s["breaker"] = {cid: {"open_until": v["open_until"], "last_error": v["last_error"]}
+                    for cid, v in breaker.snapshot().items() if v["open_until"] > time.time()}
+    s["name_by_channel"] = {c["id"]: c["name"] for c in chans}
+    return s
+
+
+@app.get("/admin/api/presets")
+async def presets(request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    return PRESETS
+
+
+@app.get("/admin/api/channels")
+async def channels_list(request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    snap = breaker.snapshot()
+    out = []
+    for c in st.config["channels"]:
+        item = {**c, "breaker": snap.get(c["id"], {})}
+        # 不向面板回传加密 Key 内容，只告知 Key 数量
+        keys = st.channel_keys(c)
+        item["api_key"] = ""
+        item["api_keys"] = []
+        item["key_count"] = len(keys)
+        out.append(item)
+    return out
+
+
+def _channel_sanitize(body: dict) -> dict:
+    """归一化渠道数据。Key 池：api_keys 列表（明文入参，DPAPI 加密落盘）。"""
+    from . import crypto
+    raw_keys = [k.strip() for k in (body.get("api_keys") or []) if k and k.strip()]
+    legacy = (body.get("api_key") or "").strip()
+    if legacy and not crypto.is_encrypted(legacy):
+        raw_keys = [legacy] + raw_keys
+    seen, enc = set(), []
+    for k in raw_keys:
+        ek = crypto.protect(k)
+        if ek not in seen:
+            seen.add(ek)
+            enc.append(ek)
+    first = enc[0] if enc else (legacy if crypto.is_encrypted(legacy) else legacy)
+    return {
+        "id": body.get("id") or ("ch_" + secrets.token_hex(4)),
+        "name": (body.get("name") or "").strip() or "未命名渠道",
+        "preset": body.get("preset") or "custom",
+        "base_url": (body.get("base_url") or "").strip(),
+        "api_key": first,
+        "api_keys": enc if enc else None,
+        "models": [m.strip() for m in (body.get("models") or []) if m and m.strip()],
+        "priority": int(body.get("priority", 100)),
+        "weight": max(1, int(body.get("weight", 1))),
+        "enabled": bool(body.get("enabled", True)),
+        "timeout": float(body["timeout"]) if body.get("timeout") not in (None, "") else None,
+        "note": body.get("note") or "",
+        "created_at": body.get("created_at") or int(time.time()),
+    }
+
+
+@app.post("/admin/api/channels")
+async def channels_create(request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    body = await request.json()
+    ch = _channel_sanitize(body)
+    if not ch["base_url"]:
+        return JSONResponse({"detail": "base_url 不能为空"}, status_code=400)
+    if not ch["models"]:
+        return JSONResponse({"detail": "至少填写一个模型"}, status_code=400)
+    st = store_mod.get_store()
+    st.config["channels"].append(ch)
+    st.save()
+    return ch
+
+
+@app.put("/admin/api/channels/{cid}")
+async def channels_update(cid: str, request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    body = await request.json()
+    st = store_mod.get_store()
+    for i, c in enumerate(st.config["channels"]):
+        if c["id"] == cid:
+            body["id"] = cid
+            merged = {**c, **body}
+            # 编辑时 Key 留空 = 保持原 Key（面板不回显加密 Key）
+            if not (body.get("api_key") or "").strip() and not (body.get("api_keys") or []):
+                merged["api_keys"] = c.get("api_keys") or ([c["api_key"]] if c.get("api_key") else [])
+                merged["api_key"] = c.get("api_key") or ""
+            st.config["channels"][i] = _channel_sanitize(merged)
+            st.save()
+            return st.config["channels"][i]
+    return JSONResponse({"detail": "渠道不存在"}, status_code=404)
+
+
+@app.delete("/admin/api/channels/{cid}")
+async def channels_delete(cid: str, request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    before = len(st.config["channels"])
+    st.config["channels"] = [c for c in st.config["channels"] if c["id"] != cid]
+    st.config["aliases"] = [
+        a for a in st.config["aliases"]
+        if all(t.get("channel_id") != cid for t in a.get("targets", []))
+    ]
+    if len(st.config["channels"]) < before:
+        st.save()
+        return {"ok": True}
+    return JSONResponse({"detail": "渠道不存在"}, status_code=404)
+
+
+@app.post("/admin/api/channels/{cid}/toggle")
+async def channels_toggle(cid: str, request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    for c in st.config["channels"]:
+        if c["id"] == cid:
+            c["enabled"] = not c.get("enabled", True)
+            st.save()
+            return c
+    return JSONResponse({"detail": "渠道不存在"}, status_code=404)
+
+
+@app.post("/admin/api/channels/{cid}/test")
+async def channels_test(cid: str, request: Request):
+    """连通性测试：GET /models + 最小对话请求（max_tokens=1）。
+    cid=__probe__ 时用请求体里的临时渠道配置测试（保存前探测）。"""
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    if cid == "__probe__":
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"detail": "请求体不是合法 JSON"}, status_code=400)
+        ch = _channel_sanitize(body)
+        ch["id"] = "probe"
+    else:
+        ch = next((c for c in st.config["channels"] if c["id"] == cid), None)
+        if not ch:
+            return JSONResponse({"detail": "渠道不存在"}, status_code=404)
+    t0 = time.time()
+    result = {"ok": False, "latency_ms": 0, "detail": ""}
+    try:
+        models = await upstream.fetch_models(ch)
+        result["models_seen"] = len(models or [])
+        ok_models = [m for m in ch.get("models", []) if m in (models or [])]
+        result["declared_models_online"] = ok_models
+    except UpstreamError as e:
+        # /models 可能不被某些中转支持，不视为失败，继续用对话探测
+        result["models_note"] = str(e)
+    try:
+        if ch.get("models"):
+            data, lat = await upstream.chat_once(ch, {
+                "model": ch["models"][0],
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 1,
+                "stream": False,
+            })
+            result["ok"] = True
+            result["latency_ms"] = int((time.time() - t0) * 1000)
+            result["reply_model"] = data.get("model")
+        else:
+            result["ok"] = bool(result.get("models_seen"))
+            result["latency_ms"] = int((time.time() - t0) * 1000)
+        result["detail"] = "连通成功" if result["ok"] else "无法完成对话请求"
+    except UpstreamError as e:
+        result["detail"] = str(e)
+        if cid != "__probe__":
+            breaker.record_failure(cid, str(e))
+    if result["ok"] and cid != "__probe__":
+        breaker.record_success(cid)
+    return result
+
+
+@app.post("/admin/api/channels/{cid}/fetch_models")
+async def channels_fetch_models(cid: str, request: Request):
+    """获取上游真实模型列表（含免费标记）。cid=__probe__ 时用请求体里的临时配置（保存前获取）。"""
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    if cid == "__probe__":
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"detail": "请求体不是合法 JSON"}, status_code=400)
+        ch = _channel_sanitize(body)
+        ch["id"] = "probe"
+    else:
+        ch = next((c for c in st.config["channels"] if c["id"] == cid), None)
+        if not ch:
+            return JSONResponse({"detail": "渠道不存在"}, status_code=404)
+    try:
+        entries = await upstream.fetch_models_raw(ch)
+        free_cnt = sum(1 for e in entries if e["free"] is True)
+        return {"models": [{"id": e["id"], "free": e["free"]} for e in entries],
+                "total": len(entries), "free_count": free_cnt,
+                "free_known": any(e["free"] is not None for e in entries)}
+    except UpstreamError as e:
+        return JSONResponse({"detail": str(e)}, status_code=502)
+
+
+@app.post("/admin/api/channels/{cid}/balance")
+async def channels_balance(cid: str, request: Request):
+    """查询上游余额/额度（已适配 OpenRouter / DeepSeek / 硅基流动）。"""
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    ch = next((c for c in st.config["channels"] if c["id"] == cid), None)
+    if not ch:
+        return JSONResponse({"detail": "渠道不存在"}, status_code=404)
+    keys = st.channel_keys(ch)
+    result = await balance_mod.query_balance(ch.get("base_url", ""), ch.get("preset", ""), keys[0] if keys else "")
+    return {"id": cid, "name": ch["name"], **result}
+
+
+@app.post("/admin/api/channels/{cid}/verify_models")
+async def channels_verify_models(cid: str, request: Request):
+    """批量 1-token 实测模型是否真实可用。cid=__probe__ 时用请求体临时配置；
+    否则用已保存渠道 + 请求体里指定的模型列表（上限 30 个）。"""
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"detail": "请求体不是合法 JSON"}, status_code=400)
+    models = [str(m).strip() for m in (body.get("models") or []) if str(m).strip()][:30]
+    if not models:
+        return JSONResponse({"detail": "没有要验证的模型"}, status_code=400)
+    if cid == "__probe__":
+        ch = _channel_sanitize(body)
+        ch["id"] = "probe"
+        ch["timeout"] = 30
+    else:
+        ch = next((c for c in st.config["channels"] if c["id"] == cid), None)
+        if not ch:
+            return JSONResponse({"detail": "渠道不存在"}, status_code=404)
+    results = await upstream.verify_models(ch, models)
+    return {"results": results, "ok_count": sum(1 for r in results if r["ok"])}
+
+
+@app.get("/admin/api/aliases")
+async def aliases_list(request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    return store_mod.get_store().config["aliases"]
+
+
+@app.post("/admin/api/aliases")
+async def aliases_create(request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    body = await request.json()
+    alias = (body.get("alias") or "").strip()
+    targets = [t for t in body.get("targets", []) if t.get("channel_id") and t.get("model")]
+    if not alias or not targets:
+        return JSONResponse({"detail": "别名与至少一条路由目标必填"}, status_code=400)
+    st = store_mod.get_store()
+    if any(a["alias"] == alias for a in st.config["aliases"]):
+        return JSONResponse({"detail": f"别名「{alias}」已存在"}, status_code=400)
+    item = {"id": "al_" + secrets.token_hex(4), "alias": alias,
+            "targets": targets, "enabled": bool(body.get("enabled", True)),
+            "note": body.get("note") or ""}
+    st.config["aliases"].append(item)
+    st.save()
+    return item
+
+
+@app.put("/admin/api/aliases/{aid}")
+async def aliases_update(aid: str, request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    body = await request.json()
+    st = store_mod.get_store()
+    for a in st.config["aliases"]:
+        if a["id"] == aid:
+            if body.get("alias"):
+                a["alias"] = body["alias"].strip()
+            if "targets" in body:
+                a["targets"] = [t for t in body["targets"] if t.get("channel_id") and t.get("model")]
+            if "enabled" in body:
+                a["enabled"] = bool(body["enabled"])
+            st.save()
+            return a
+    return JSONResponse({"detail": "规则不存在"}, status_code=404)
+
+
+@app.delete("/admin/api/aliases/{aid}")
+async def aliases_delete(aid: str, request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    st.config["aliases"] = [a for a in st.config["aliases"] if a["id"] != aid]
+    st.save()
+    return {"ok": True}
+
+
+@app.get("/admin/api/candidates")
+async def candidates_view(request: Request, model: str = ""):
+    g = _admin_guard(request)
+    if g:
+        return g
+    return {"model": model, "candidates": candidates_overview(model)}
+
+
+# ---- API Keys ----
+@app.get("/admin/api/keys")
+async def keys_list(request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    return store_mod.get_store().config["api_keys"]
+
+
+@app.post("/admin/api/keys")
+async def keys_create(request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    body = await request.json()
+    st = store_mod.get_store()
+    item = {
+        "id": "k_" + secrets.token_hex(4),
+        "name": (body.get("name") or "").strip() or "未命名密钥",
+        "key": keys_mod.generate_key(),
+        "enabled": True,
+        "created_at": int(time.time()),
+    }
+    st.config["api_keys"].append(item)
+    st.save()
+    return item
+
+
+@app.delete("/admin/api/keys/{kid}")
+async def keys_delete(kid: str, request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    if len([k for k in st.config["api_keys"] if k.get("enabled", True)]) <= 1:
+        return JSONResponse({"detail": "至少保留一个启用的密钥"}, status_code=400)
+    st.config["api_keys"] = [k for k in st.config["api_keys"] if k["id"] != kid]
+    st.save()
+    return {"ok": True}
+
+
+@app.post("/admin/api/keys/{kid}/toggle")
+async def keys_toggle(kid: str, request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    for k in st.config["api_keys"]:
+        if k["id"] == kid:
+            k["enabled"] = not k.get("enabled", True)
+            st.save()
+            return k
+    return JSONResponse({"detail": "密钥不存在"}, status_code=404)
+
+
+# ---- 免费资源目录 ----
+@app.get("/admin/api/free/list")
+async def free_list(request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    return freecatalog.all_entries(store_mod.get_store())
+
+
+async def _test_free_entry(entry: dict, api_key: str = "") -> dict:
+    """测试单个免费条目：未填 Key 的大厂服务只探测可达性，其余真实对话测试。"""
+    result = {"ts": time.time(), "ok": False, "mode": "chat", "latency_ms": 0, "detail": ""}
+    if not (entry.get("base_url") or "").strip():
+        result["mode"] = "none"
+        result["detail"] = "接口地址未配置：点「编辑」补充 base_url，或从官方文档查询"
+        return result
+    ch = upstream.make_test_channel(entry["base_url"], entry["models"], (api_key or "").strip(), entry["name"])
+    if entry.get("needs_key", True) and not (api_key or "").strip():
+        result["mode"] = "probe"
+        ok, lat, status, err = await upstream.probe_reachable(ch)
+        result["latency_ms"] = lat
+        if ok:
+            result["ok"] = True
+            result["detail"] = f"地址可达（HTTP {status}），注册 Key 后即可使用"
+        else:
+            result["detail"] = f"地址不可达（{err}）：国内网络可能需要代理"
+        return result
+    try:  # /models 不被支持不算失败
+        await upstream.fetch_models(ch)
+    except UpstreamError:
+        pass
+    try:
+        data, lat = await upstream.chat_once(ch, {
+            "model": entry["models"][0],
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 1,
+        })
+        result["ok"] = True
+        result["latency_ms"] = lat
+        result["detail"] = f"对话测试成功，应答模型 {data.get('model') or entry['models'][0]}"
+    except UpstreamError as e:
+        result["detail"] = str(e)[:300]
+    return result
+
+
+@app.post("/admin/api/free/test")
+async def free_test(request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    body = await request.json()
+    entry = freecatalog.find_entry(st, body.get("id") or "")
+    if not entry:
+        return JSONResponse({"detail": "条目不存在"}, status_code=404)
+    result = await _test_free_entry(entry, body.get("api_key") or "")
+    freecatalog.save_result(st, entry["id"], result)
+    st.save()
+    return {"id": entry["id"], **result}
+
+
+@app.post("/admin/api/free/test_all")
+async def free_test_all(request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    out = []
+    for entry in freecatalog.all_entries(st):
+        result = await _test_free_entry(entry)
+        freecatalog.save_result(st, entry["id"], result)
+        out.append({"id": entry["id"], "name": entry["name"], **result})
+    st.save()
+    return {"results": out}
+
+
+@app.post("/admin/api/free/add_channel")
+async def free_add_channel(request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    body = await request.json()
+    entry = freecatalog.find_entry(st, body.get("id") or "")
+    if not entry:
+        return JSONResponse({"detail": "条目不存在"}, status_code=404)
+    if not (entry.get("base_url") or "").strip():
+        return JSONResponse({"detail": "该服务的网关地址需登录控制台获取，请先在官网文档查询后用自定义条目接入"}, status_code=400)
+    ch = _channel_sanitize({
+        "name": (body.get("channel_name") or "").strip() or entry["name"],
+        "base_url": entry["base_url"],
+        "api_key": (body.get("api_key") or "").strip(),
+        "models": entry["models"],
+        "priority": 100,
+        "note": f"来自免费目录 {entry['id']}（额度以官网为准）",
+    })
+    st.config["channels"].append(ch)
+    st.save()
+    return ch
+
+
+@app.post("/admin/api/free/custom")
+async def free_custom_create(request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    body = await request.json()
+    try:
+        entry = freecatalog.add_custom(st, body, strict=True)
+    except ValueError as e:
+        return JSONResponse({"detail": str(e)}, status_code=400)
+    st.save()
+    return entry
+
+
+@app.put("/admin/api/free/custom/{eid}")
+async def free_custom_update(eid: str, request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    body = await request.json()
+    entry = freecatalog.update_custom(st, eid, body)
+    if not entry:
+        return JSONResponse({"detail": "条目不存在（内置条目不可编辑）"}, status_code=404)
+    st.save()
+    return entry
+
+
+@app.post("/admin/api/free/search")
+async def free_search(request: Request):
+    """手动触发的在线检索：抓取配置的源页面，解析条目并标注与现有目录的重复情况。不写库。"""
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    sources = [s.strip() for s in st.settings.get("free_sources") if s and s.strip()]
+    if not sources:
+        sources = list(freesearch.DEFAULT_SOURCES)
+    existing = freecatalog.all_entries(st)
+    client = await upstream.get_client()
+    out = []
+    for url in sources:
+        res = await freesearch.fetch_source(client, url)
+        if res["ok"]:
+            freesearch.annotate_duplicates(res["items"], existing)
+        out.append({"url": url, **res})
+    return {"sources": out}
+
+
+@app.post("/admin/api/free/import")
+async def free_import(request: Request):
+    """把预览勾选的条目导入为自定义条目。"""
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    body = await request.json()
+    items = body.get("items") or []
+    if not isinstance(items, list) or not items:
+        return JSONResponse({"detail": "没有要导入的条目"}, status_code=400)
+    existing_names = {e["name"] for e in freecatalog.all_entries(st)}
+    created, skipped = [], []
+    for it in items[:80]:
+        if not isinstance(it, dict):
+            continue
+        name = (it.get("name") or "").strip()
+        if not name or name in existing_names:
+            skipped.append(name or "(无名条目)")
+            continue
+        try:
+            entry = freecatalog.add_custom(st, it, strict=False)
+            existing_names.add(entry["name"])
+            created.append(entry["name"])
+        except ValueError as e:
+            skipped.append(f"{name}: {e}")
+    st.save()
+    return {"created": created, "skipped": skipped}
+
+
+@app.delete("/admin/api/free/custom/{eid}")
+async def free_custom_delete(eid: str, request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    if freecatalog.remove_custom(st, eid):
+        st.save()
+        return {"ok": True}
+    return JSONResponse({"detail": "条目不存在"}, status_code=404)
+
+
+# ---- 日志与统计 ----
+@app.get("/admin/api/logs")
+async def logs(request: Request, limit: int = 50, offset: int = 0, status: str = "",
+               channel: str = "", model: str = "", q: str = ""):
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    total, rows = st.query_logs(limit=min(limit, 200), offset=offset,
+                                status=status or None, channel_id=channel or None,
+                                model=model or None, q=q or None)
+    return {"total": total, "rows": rows}
+
+
+@app.post("/admin/api/logs/clear")
+async def logs_clear(request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    store_mod.get_store().clear_logs()
+    return {"ok": True}
+
+
+@app.get("/admin/api/stats")
+async def stats(request: Request, hours: int = 24):
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    hours = max(1, min(hours, 24 * 30))
+    return {"summary": st.stats_summary(hours), "timeseries": st.timeseries(hours)}
+
+
+# ---- 设置 ----
+@app.get("/admin/api/settings")
+async def settings_get(request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    s = dict(st.settings)
+    s["admin_password"] = bool(s["admin_password"])
+    return s
+
+
+@app.put("/admin/api/settings")
+async def settings_put(request: Request):
+    g = _admin_guard(request)
+    if g:
+        return g
+    body = await request.json()
+    st = store_mod.get_store()
+    patch = {}
+    if "free_sources" in body:
+        srcs = body["free_sources"]
+        if isinstance(srcs, str):
+            srcs = srcs.replace("\r", "\n").split("\n")
+        if isinstance(srcs, list):
+            patch["free_sources"] = [s.strip() for s in srcs if s and s.strip()][:10]
+    for k in ("port", "host", "auth_required", "default_strategy", "timeout_seconds",
+              "connect_timeout", "cooldown_failures", "cooldown_seconds", "autostart",
+              "tray_on_close", "onboarded"):
+        if k in body:
+            patch[k] = body[k]
+    if "port" in patch:
+        p = int(patch["port"])
+        if not (1 <= p <= 65535):
+            return JSONResponse({"detail": "端口范围 1-65535"}, status_code=400)
+        patch["port"] = p
+    if body.get("admin_password") is not None and body["admin_password"] != "":
+        patch["admin_password"] = str(body["admin_password"])[:128]
+    if body.get("clear_admin_password"):
+        patch["admin_password"] = ""
+    st.update_settings(patch)
+    if "autostart" in patch:
+        try:
+            from .tray import set_autostart
+            set_autostart(bool(patch["autostart"]))
+        except Exception:
+            pass
+    _issue_admin_token()
+    return {"ok": True, "restart_required": "port" in patch or "host" in patch}
+
+
+# ---- 备份与恢复 ----
+@app.get("/admin/api/backup")
+async def backup_config(request: Request, sanitize: bool = True):
+    """导出配置备份。sanitize=True 时渠道上游 Key 以 *** 代替（防泄露）；
+    sanitize=False 时解密导出明文（本机 DPAPI 加密的 Key 导出后可在新机直接使用）。"""
+    g = _admin_guard(request)
+    if g:
+        return g
+    import copy
+    st = store_mod.get_store()
+    cfg = copy.deepcopy(st.config)
+    for c in cfg.get("channels", []):
+        if c.get("api_key") or c.get("api_keys"):
+            if sanitize:
+                c["api_key"] = "***"
+                c["api_keys"] = ["***"] * len(c.get("api_keys") or [""])
+            else:
+                keys = st.channel_keys(c)
+                c["api_key"] = keys[0] if keys else ""
+                c["api_keys"] = keys
+    return cfg
+
+
+@app.post("/admin/api/restore")
+async def restore_config(request: Request):
+    """导入配置备份：覆盖 channels/aliases/api_keys/free_custom 与可识别的设置项。"""
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    body = await request.json()
+    cfg = body.get("config") if isinstance(body.get("config"), dict) else body
+    if not isinstance(cfg, dict):
+        return JSONResponse({"detail": "备份文件格式不正确"}, status_code=400)
+    import copy
+    src = copy.deepcopy(cfg)
+    for section in ("channels", "aliases", "api_keys", "free_custom"):
+        if isinstance(src.get(section), list):
+            st.config[section] = src[section]
+    if isinstance(src.get("settings"), dict):
+        for k in store_mod.DEFAULT_SETTINGS:
+            if k in src["settings"]:
+                st.config["settings"][k] = src["settings"][k]
+        st.config["settings"].setdefault("onboarded", True)  # 恢复过的环境不再弹向导
+    if isinstance(src.get("free_results"), dict):
+        st.config["free_results"] = src["free_results"]
+    st.save()
+    return {
+        "ok": True,
+        "channels": len(st.config["channels"]),
+        "aliases": len(st.config["aliases"]),
+        "api_keys": len(st.config["api_keys"]),
+        "free_custom": len(st.config["free_custom"]),
+    }
+
+
+# ------------------------------------------------------- 静态面板
+
+_dashboard = Path(store_mod.resource_dir())
+if (_dashboard / "index.html").exists():
+    app.mount("/admin/static", StaticFiles(directory=str(_dashboard)), name="dashboard")
+
+
+@app.get("/admin")
+@app.get("/admin/{rest:path}")
+async def admin_page(rest: str = ""):
+    index = _dashboard / "index.html"
+    if index.exists():
+        return RedirectResponse("/admin/static/index.html", status_code=302)
+    return JSONResponse({"detail": "面板资源缺失"}, status_code=404)
+
+
+@app.get("/")
+async def root():
+    return RedirectResponse("/admin", status_code=302)

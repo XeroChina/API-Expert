@@ -1,0 +1,1249 @@
+/* 智汇路由 SmartRoute 管理面板 */
+"use strict";
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => [...document.querySelectorAll(sel)];
+
+/* ---------------- 主题系统 ---------------- */
+(function initTheme() {
+  const saved = localStorage.getItem("zj_theme");
+  const prefersLight = window.matchMedia?.("(prefers-color-scheme: light)").matches;
+  const theme = saved || (prefersLight ? "light" : "dark");
+  if (theme === "light") document.documentElement.setAttribute("data-theme", "light");
+  updateThemeToggle();
+})();
+
+function updateThemeToggle() {
+  const btn = $("#theme-toggle");
+  if (!btn) return;
+  const isLight = document.documentElement.getAttribute("data-theme") === "light";
+  btn.textContent = isLight ? "☀️" : "🌙";
+  btn.title = isLight ? "切换为深色主题" : "切换为浅色主题";
+}
+
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest?.("#theme-toggle");
+  if (!btn) return;
+  const isLight = document.documentElement.getAttribute("data-theme") === "light";
+  const next = isLight ? "dark" : "light";
+  if (next === "light") document.documentElement.setAttribute("data-theme", "light");
+  else document.documentElement.removeAttribute("data-theme");
+  localStorage.setItem("zj_theme", next);
+  updateThemeToggle();
+});
+
+let ADMIN_TOKEN = localStorage.getItem("sr_admin_token") || "";
+let PRESETS = [];
+let FREE_CATALOG_CACHE = [];
+let CHANNELS = [];
+let trendChart = null, channelChart = null;
+let logPage = 0, logPageSize = 50;
+
+/* ---------------- 基础 ---------------- */
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({"Content-Type": "application/json"}, opts.headers || {});
+  if (ADMIN_TOKEN) headers["X-Admin-Token"] = ADMIN_TOKEN;
+  const resp = await fetch("/admin/api" + path, {
+    method: opts.method || "GET",
+    headers,
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  if (resp.status === 401) { showLogin(); throw new Error("需要登录"); }
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+  return data;
+}
+
+function toast(msg, type = "ok") {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.className = "toast " + type;
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.add("hidden"), 2600);
+}
+
+function fmtTime(ts) {
+  if (!ts) return "-";
+  const d = new Date(ts * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function fmtTokens(n) {
+  n = n || 0;
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
+  return String(n);
+}
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+/* ---------------- 登录 ---------------- */
+
+async function tryLogin(pwd) {
+  const r = await fetch("/admin/api/auth", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password: pwd }),
+  });
+  if (!r.ok) throw new Error("口令错误");
+  const data = await r.json();
+  ADMIN_TOKEN = data.token;
+  localStorage.setItem("sr_admin_token", ADMIN_TOKEN);
+  $("#login-mask").classList.add("hidden");
+  boot();
+}
+
+function showLogin() {
+  $("#login-mask").classList.remove("hidden");
+  $("#login-pwd").focus();
+}
+
+/* ---------------- 视图切换 ---------------- */
+
+function switchView(name) {
+  $$("nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === name));
+  $$(".view").forEach((v) => v.classList.toggle("hidden", v.dataset.view !== name));
+  if (name === "dashboard") loadOverview();
+  if (name === "channels") loadChannels();
+  if (name === "routes") loadRoutes();
+  if (name === "logs") loadLogs();
+  if (name === "keys") loadKeys();
+  if (name === "free") loadFree();
+  if (name === "playground") loadPlaygroundModels();
+  if (name === "settings") loadSettings();
+}
+$$("nav a").forEach((a) => a.addEventListener("click", () => switchView(a.dataset.view)));
+
+/* ---------------- 仪表盘 ---------------- */
+
+async function loadOverview() {
+  try {
+    const s = await api("/overview");
+    $("#st-total").textContent = s.total;
+    $("#st-rate").textContent = s.total ? ((s.success / s.total) * 100).toFixed(1) + "%" : "-";
+    $("#st-tokens").textContent = fmtTokens(s.tokens);
+    $("#st-latency").textContent = s.avg_latency_ms + " ms";
+    $("#st-channels").textContent = `${s.enabled_count} / ${s.channel_count}`;
+    $("#gateway-status").textContent = "● 运行中 · 端口 " + (s.port || "");
+    renderTrend(s.timeseries);
+    renderChannelChart(s.channels);
+    loadRecentLogs();
+  } catch (e) { /* 已由 api 处理 */ }
+}
+
+function renderTrend(series) {
+  if (typeof Chart === "undefined") return;
+  const ctx = $("#chart-trend");
+  const labels = series.map((p) => {
+    const d = new Date(p.ts * 1000);
+    return String(d.getHours()).padStart(2, "0") + ":00";
+  });
+  if (trendChart) trendChart.destroy();
+  trendChart = new Chart(ctx, {
+    type: "line",
+    data: {
+      labels,
+      datasets: [
+        { label: "成功", data: series.map((p) => p.success), borderColor: "#34d399", backgroundColor: "rgba(52,211,153,.15)", fill: true, tension: .35, pointRadius: 2 },
+        { label: "失败", data: series.map((p) => p.error), borderColor: "#f87171", backgroundColor: "rgba(248,113,113,.15)", fill: true, tension: .35, pointRadius: 2 },
+      ],
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: false,
+      scales: { x: { ticks: { color: "#8b93b5", maxTicksLimit: 12 }, grid: { color: "rgba(44,51,87,.5)" } },
+                y: { beginAtZero: true, ticks: { color: "#8b93b5", precision: 0 }, grid: { color: "rgba(44,51,87,.5)" } } },
+      plugins: { legend: { labels: { color: "#c8cdf0" } } },
+    },
+  });
+}
+
+function renderChannelChart(chans) {
+  if (typeof Chart === "undefined") return;
+  if (channelChart) channelChart.destroy();
+  channelChart = new Chart($("#chart-channel"), {
+    type: "bar",
+    data: {
+      labels: chans.length ? chans.map((c) => c.name) : ["暂无数据"],
+      datasets: [{ label: "请求数", data: chans.length ? chans.map((c) => c.total) : [0], backgroundColor: "#6366f1", borderRadius: 6 }],
+    },
+    options: {
+      indexAxis: "y", responsive: true, maintainAspectRatio: false, animation: false,
+      scales: { x: { beginAtZero: true, ticks: { color: "#8b93b5", precision: 0 }, grid: { color: "rgba(44,51,87,.5)" } },
+                y: { ticks: { color: "#c8cdf0" }, grid: { display: false } } },
+      plugins: { legend: { display: false } },
+    },
+  });
+}
+
+async function loadRecentLogs() {
+  const { rows } = await api("/logs?limit=8");
+  const tb = $("#recent-table tbody");
+  tb.innerHTML = rows.map((r) => `
+    <tr>
+      <td class="dim">${fmtTime(r.ts)}</td>
+      <td>${esc(r.model || "-")}</td>
+      <td>${esc(r.channel_name || "-")}</td>
+      <td>${r.status === "success" ? '<span class="status-ok">成功</span>' : '<span class="status-err">失败</span>'}</td>
+      <td class="dim">${r.latency_ms} ms</td>
+      <td class="dim">${fmtTokens(r.total_tokens)}</td>
+    </tr>`).join("") || `<tr><td colspan="6" class="empty">暂无请求记录</td></tr>`;
+}
+
+/* ---------------- 渠道管理 ---------------- */
+
+async function loadChannels() {
+  CHANNELS = await api("/channels");
+  const tb = $("#channel-table tbody");
+  $("#channel-empty").classList.toggle("hidden", CHANNELS.length > 0);
+  tb.innerHTML = CHANNELS.map((c) => {
+    const online = c.enabled ? '<span class="status-ok">运行</span>' : '<span class="dim">已停用</span>';
+    const cooling = c.breaker && c.breaker.open_until > Date.now() / 1000
+      ? `<span class="status-err">熔断中 ${Math.ceil(c.breaker.open_until - Date.now() / 1000)}s</span>` : "";
+    const keyInfo = (c.key_count || 0) > 1 ? `<span class="tag kind-tag">${c.key_count} 把 Key</span>` : "";
+    return `<tr>
+      <td><input type="checkbox" ${c.enabled ? "checked" : ""} onchange="toggleChannel('${c.id}')"></td>
+      <td><b>${esc(c.name)}</b>${c.note ? `<div class="dim">${esc(c.note)}</div>` : ""}</td>
+      <td class="dim">${esc(c.base_url)}</td>
+      <td>${c.models.map((m) => `<span class="tag">${esc(m)}</span>`).join("")}</td>
+      <td>${c.priority}</td>
+      <td>${c.weight}</td>
+      <td>${online} ${cooling} ${keyInfo}</td>
+      <td>
+        <button class="btn small" onclick="testChannel('${c.id}')">测试</button>
+        <button class="btn small" onclick="balanceChannel('${c.id}')">余额</button>
+        <button class="btn small" onclick="fetchChannelModels('${c.id}')">拉模型</button>
+        <button class="btn small" onclick="editChannel('${c.id}')">编辑</button>
+        <button class="btn small danger" onclick="delChannel('${c.id}')">删除</button>
+      </td>
+    </tr>`;
+  }).join("");
+}
+
+window.balanceChannel = async (id) => {
+  toast("正在查询上游余额…");
+  const r = await api(`/channels/${id}/balance`, { method: "POST" });
+  if (r.ok) toast(`💰 ${r.name}: ${r.text}`);
+  else toast((r.unsupported ? "⚠️ " : "❌ ") + r.text, "err");
+};
+
+window.toggleChannel = async (id) => { await api(`/channels/${id}/toggle`, { method: "POST" }); loadChannels(); };
+window.delChannel = async (id) => {
+  if (!confirm("确定删除该渠道？引用它的路由规则也会一并清除。")) return;
+  await api(`/channels/${id}`, { method: "DELETE" });
+  toast("已删除"); loadChannels();
+};
+window.testChannel = async (id) => {
+  toast("正在测试连通…");
+  const r = await api(`/channels/${id}/test`, { method: "POST" });
+  if (r.ok) toast(`连通成功 · ${r.latency_ms}ms · 应答模型 ${r.reply_model || "-"}`);
+  else toast("测试失败：" + r.detail, "err");
+  loadChannels();
+};
+window.fetchChannelModels = async (id) => {
+  toast("正在拉取上游模型列表…");
+  try {
+    const r = await api(`/channels/${id}/fetch_models`, { method: "POST" });
+    PICKED = (r.models || []).map((m) => ({ id: m.id, free: m.free, _on: m.free === true }));
+    if (!PICKED.length) return toast("上游未返回任何模型", "err");
+    const ch = CHANNELS.find((c) => c.id === id);
+    openChannelModal(ch);
+    $("#ch-model-picker").classList.remove("hidden");
+    $("#picker-filter").value = "";
+    $("#ch-models-hint").textContent = `已拉取 ${PICKED.length} 个模型` +
+      (r.free_known ? `，接口标记免费 ${r.free_count} 个` : "（该接口未提供价格信息）");
+    pickerRender();
+    syncPickerChecks();
+  } catch (e) { toast("拉取失败：" + e.message, "err"); }
+};
+
+function fillPresetSelect() {
+  const sel = $("#ch-preset");
+  sel.innerHTML = PRESETS.map((p) => `<option value="${p.key}">${p.icon} ${p.label}</option>`).join("");
+  sel.onchange = () => {
+    const p = PRESETS.find((x) => x.key === sel.value);
+    if (p && p.base_url) $("#ch-baseurl").value = p.base_url;
+    if (p && p.models && !$("#ch-models").value.trim()) $("#ch-models").value = p.models.join("\n");
+  };
+}
+
+function openChannelModal(ch) {
+  $("#channel-modal-title").textContent = ch ? "编辑渠道" : "添加渠道";
+  $("#ch-name").value = ch ? ch.name : "";
+  $("#ch-baseurl").value = ch ? ch.base_url : "";
+  $("#ch-key").value = "";  // 加密存储不回显；留空 = 保持原 Key
+  $("#ch-key").placeholder = ch && (ch.key_count || 0) > 0
+    ? `留空保持原 Key（当前 ${ch.key_count} 把，多 Key 自动轮换）`
+    : "每行一个 Key，多 Key 自动轮换；本地 Ollama 可留空";
+  $("#ch-models").value = ch ? ch.models.join("\n") : "";
+  $("#ch-priority").value = ch ? ch.priority : 100;
+  $("#ch-weight").value = ch ? ch.weight : 1;
+  $("#ch-timeout").value = ch && ch.timeout ? ch.timeout : "";
+  $("#ch-note").value = ch ? (ch.note || "") : "";
+  $("#ch-test-result").textContent = "";
+  $("#ch-models-hint").textContent = "";
+  $("#ch-model-picker").classList.add("hidden");
+  $("#ch-verify-results").classList.add("hidden");
+  if (ch) $("#ch-preset").value = ch.preset || "custom";
+  $("#ch-preset").dataset.editing = ch ? ch.id : "";
+  $("#modal-channel").classList.remove("hidden");
+}
+window.editChannel = (id) => openChannelModal(CHANNELS.find((c) => c.id === id));
+
+$("#btn-add-channel").addEventListener("click", () => openChannelModal(null));
+$("#ch-cancel").addEventListener("click", () => $("#modal-channel").classList.add("hidden"));
+
+$("#ch-test-before-save").addEventListener("click", async () => {
+  const probe = {
+    name: "(测试)", base_url: $("#ch-baseurl").value.trim(), api_key: $("#ch-key").value,
+    models: $("#ch-models").value.split("\n").map((s) => s.trim()).filter(Boolean), timeout: $("#ch-timeout").value,
+  };
+  if (!probe.base_url || !probe.models.length) return toast("请先填写接口地址和模型", "err");
+  $("#ch-test-result").textContent = "测试中…";
+  try {
+    const r = await api("/channels/__probe__/test", { method: "POST", body: probe });
+    $("#ch-test-result").textContent = r.ok ? `✅ 连通成功 ${r.latency_ms}ms` : "❌ " + r.detail;
+  } catch (e) { $("#ch-test-result").textContent = "❌ " + e.message; }
+});
+
+$("#ch-save").addEventListener("click", async () => {
+  const body = {
+    preset: $("#ch-preset").value,
+    name: $("#ch-name").value,
+    base_url: $("#ch-baseurl").value,
+    api_key: $("#ch-key").value,
+    models: $("#ch-models").value.split("\n").map((s) => s.trim()).filter(Boolean),
+    priority: +$("#ch-priority").value || 100,
+    weight: +$("#ch-weight").value || 1,
+    timeout: $("#ch-timeout").value === "" ? null : +$("#ch-timeout").value,
+    note: $("#ch-note").value,
+    enabled: true,
+  };
+  try {
+    const editing = $("#ch-preset").dataset.editing;
+    if (editing) await api(`/channels/${editing}`, { method: "PUT", body });
+    else await api("/channels", { method: "POST", body });
+    $("#modal-channel").classList.add("hidden");
+    toast("渠道已保存"); loadChannels();
+  } catch (e) { toast(e.message, "err"); }
+});
+
+/* ---------------- 路由规则 ---------------- */
+
+async function loadRoutes() {
+  const [aliases, settings] = await Promise.all([api("/aliases"), api("/settings")]);
+  $("#strategy-select").value = settings.default_strategy || "priority";
+  const list = $("#alias-list");
+  $("#alias-empty").classList.toggle("hidden", aliases.length > 0);
+  const chName = (id) => (CHANNELS.find((c) => c.id === id) || {}).name || "?";
+  list.innerHTML = aliases.map((a) => `
+    <div class="alias-card">
+      <div class="alias-head">
+        <span class="alias-name">${esc(a.alias)}</span>
+        <input type="checkbox" ${a.enabled ? "checked" : ""} onchange="toggleAlias('${a.id}')">
+        <span class="muted">${a.enabled ? "启用" : "停用"}</span>
+        <span class="spacer"></span>
+        <button class="btn small" onclick="editAlias('${a.id}')">编辑</button>
+        <button class="btn small danger" onclick="delAlias('${a.id}')">删除</button>
+      </div>
+      <div class="chain">
+        ${a.targets.map((t, i) => (i ? '<span class="arrow">→</span>' : "") +
+          `<span class="node">${esc(chName(t.channel_id))} / <b>${esc(t.model)}</b></span>`).join("")}
+      </div>
+    </div>`).join("");
+  window._aliases = aliases;
+}
+
+window.toggleAlias = async (id) => {
+  const a = window._aliases.find((x) => x.id === id);
+  await api(`/aliases/${id}`, { method: "PUT", body: { enabled: !a.enabled } });
+  loadRoutes();
+};
+window.delAlias = async (id) => {
+  if (!confirm("删除该路由规则？")) return;
+  await api(`/aliases/${id}`, { method: "DELETE" }); loadRoutes();
+};
+window.editAlias = (id) => openAliasModal(window._aliases.find((x) => x.id === id));
+
+let aliasTargets = [];
+function targetRow(t, idx) {
+  return `<div class="target-row" data-idx="${idx}">
+    <span class="order">${idx + 1}</span>
+    <select class="tr-channel" style="flex:1">
+      ${CHANNELS.map((c) => `<option value="${c.id}" ${t.channel_id === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+    </select>
+    <input class="tr-model" placeholder="上游模型名" style="flex:1" value="${esc(t.model || "")}">
+    <button class="btn small" onclick="moveTarget(${idx},-1)">↑</button>
+    <button class="btn small" onclick="moveTarget(${idx},1)">↓</button>
+    <button class="btn small danger" onclick="removeTarget(${idx})">✕</button>
+  </div>`;
+}
+window.moveTarget = (idx, d) => {
+  const j = idx + d;
+  if (j < 0 || j >= aliasTargets.length) return;
+  [aliasTargets[idx], aliasTargets[j]] = [aliasTargets[j], aliasTargets[idx]];
+  renderTargets();
+};
+window.removeTarget = (idx) => { aliasTargets.splice(idx, 1); renderTargets(); };
+function renderTargets() {
+  $("#al-targets").innerHTML = aliasTargets.map((t, i) => targetRow(t, i)).join("");
+}
+
+function openAliasModal(alias) {
+  $("#alias-modal-title").textContent = alias ? "编辑路由规则" : "新建路由规则";
+  $("#al-alias").value = alias ? alias.alias : "";
+  aliasTargets = alias ? alias.targets.map((t) => ({ ...t })) : [{ channel_id: CHANNELS[0]?.id || "", model: "" }];
+  renderTargets();
+  $("#modal-alias").classList.remove("hidden");
+}
+$("#btn-add-alias").addEventListener("click", () => {
+  if (!CHANNELS.length) return toast("请先在「渠道管理」添加渠道", "err");
+  openAliasModal(null);
+});
+$("#al-add-target").addEventListener("click", () => {
+  aliasTargets.push({ channel_id: CHANNELS[0]?.id || "", model: "" });
+  renderTargets();
+});
+$("#al-cancel").addEventListener("click", () => $("#modal-alias").classList.add("hidden"));
+$("#al-save").addEventListener("click", async () => {
+  const rows = $$("#al-targets .target-row");
+  const targets = rows.map((r) => ({
+    channel_id: r.querySelector(".tr-channel").value,
+    model: r.querySelector(".tr-model").value.trim(),
+  })).filter((t) => t.model);
+  const body = { alias: $("#al-alias").value, targets };
+  try {
+    const editing = $("#alias-modal-title").textContent === "编辑路由规则"
+      ? window._editingAliasId : null;
+    if (editing) await api(`/aliases/${editing}`, { method: "PUT", body });
+    else await api("/aliases", { method: "POST", body });
+    $("#modal-alias").classList.add("hidden");
+    toast("路由规则已保存"); loadRoutes();
+  } catch (e) { toast(e.message, "err"); }
+});
+const _origEditAlias = window.editAlias;
+window.editAlias = (id) => { window._editingAliasId = id; _origEditAlias(id); };
+
+$("#strategy-select").addEventListener("change", async (e) => {
+  await api("/settings", { method: "PUT", body: { default_strategy: e.target.value } });
+  const chip = $("#strategy-saved");
+  chip.classList.add("show"); setTimeout(() => chip.classList.remove("show"), 1500);
+});
+
+/* ---------------- 请求日志 ---------------- */
+
+async function loadLogs() {
+  const params = new URLSearchParams({
+    limit: logPageSize, offset: logPage * logPageSize,
+    status: $("#log-status").value, model: $("#log-model").value,
+    q: $("#log-q").value, channel: $("#log-channel").value,
+  });
+  const { total, rows } = await api("/logs?" + params);
+  $("#log-page-info").textContent = `第 ${logPage + 1} 页 · 共 ${total} 条`;
+  const tb = $("#log-table tbody");
+  tb.innerHTML = rows.map((r, i) => {
+    const hasDetail = !!(r.req_summary || r.route_note);
+    const main = `
+    <tr>
+      <td class="dim">${fmtTime(r.ts)}</td>
+      <td>${esc(r.model || "-")}</td>
+      <td>${esc(r.channel_name || "-")}</td>
+      <td>${r.status === "success" ? '<span class="status-ok">成功</span>' : '<span class="status-err">失败</span>'}</td>
+      <td class="dim">${r.status_code ?? "-"}</td>
+      <td class="dim">${r.latency_ms} ms</td>
+      <td class="dim">${r.stream ? "流式" : "-"}</td>
+      <td class="dim">${fmtTokens(r.total_tokens)}</td>
+      <td class="dim" style="max-width:260px;word-break:break-all">${esc(r.error || "")}
+        ${hasDetail ? '<a class="log-toggle" data-i="' + i + '" style="cursor:pointer;color:#8ea6ff">详情</a>' : ""}</td>
+    </tr>`;
+    const detail = hasDetail ? `
+    <tr class="log-detail hidden" data-i="${i}"><td colspan="9" class="dim" style="background:rgba(11,14,31,.4)">
+      ${r.req_summary ? `<div>📝 请求：${esc(r.req_summary)}</div>` : ""}
+      ${r.route_note ? `<div>🧭 路由：${esc(r.route_note)}</div>` : ""}
+    </td></tr>` : "";
+    return main + detail;
+  }).join("") || `<tr><td colspan="9" class="empty">无记录</td></tr>`;
+}
+$("#log-table tbody").addEventListener("click", (e) => {
+  const a = e.target.closest(".log-toggle");
+  if (!a) return;
+  const row = document.querySelector(`.log-detail[data-i="${a.dataset.i}"]`);
+  if (row) row.classList.toggle("hidden");
+});
+$("#btn-log-refresh").addEventListener("click", () => { logPage = 0; loadLogs(); });
+$("#log-prev").addEventListener("click", () => { if (logPage > 0) { logPage--; loadLogs(); } });
+$("#log-next").addEventListener("click", () => { logPage++; loadLogs().catch(() => { logPage--; }); });
+$("#btn-clear-logs").addEventListener("click", async () => {
+  if (!confirm("确定清空全部请求日志？")) return;
+  await api("/logs/clear", { method: "POST" }); toast("日志已清空"); loadLogs();
+});
+
+async function fillChannelFilter() {
+  if (!CHANNELS.length) CHANNELS = await api("/channels");
+  $("#log-channel").innerHTML = '<option value="">全部渠道</option>' +
+    CHANNELS.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
+}
+
+/* ---------------- API Keys ---------------- */
+
+async function loadKeys() {
+  const keys = await api("/keys");
+  const tb = $("#key-table tbody");
+  tb.innerHTML = keys.map((k) => `
+    <tr>
+      <td>${esc(k.name)}</td>
+      <td><code class="key-code">${esc(k.key)}</code>
+          <button class="btn small" onclick="copyKey('${k.id}')">复制</button></td>
+      <td>${k.enabled ? '<span class="status-ok">启用</span>' : '<span class="dim">停用</span>'}</td>
+      <td class="dim">${fmtTime(k.created_at)}</td>
+      <td>
+        <button class="btn small" onclick="showAccess('${k.id}')">接入配置</button>
+        <button class="btn small" onclick="toggleKey('${k.id}')">${k.enabled ? "停用" : "启用"}</button>
+        <button class="btn small danger" onclick="delKey('${k.id}')">删除</button>
+      </td>
+    </tr>`).join("");
+}
+window.copyKey = (id) => {
+  const k = (window._keys || []).find((x) => x.id === id);
+  navigator.clipboard.writeText(k ? k.key : "").then(() => toast("已复制到剪贴板"));
+};
+const _loadKeys = loadKeys;
+loadKeys = async () => { window._keys = await api("/keys"); _loadKeys(); };
+window.toggleKey = async (id) => { await api(`/keys/${id}/toggle`, { method: "POST" }); loadKeys(); };
+window.showAccess = (id) => {
+  const k = (window._keys || []).find((x) => x.id === id);
+  if (!k) return;
+  const model = ($("#pg-model") && $("#pg-model").value) || "auto";
+  showAccessBlocks(k.name, k.key, model);
+};
+$("#access-close").addEventListener("click", () => $("#modal-access").classList.add("hidden"));
+window.delKey = async (id) => {
+  if (!confirm("删除后使用该密钥的客户端将无法访问，确定？")) return;
+  try { await api(`/keys/${id}`, { method: "DELETE" }); loadKeys(); }
+  catch (e) { toast(e.message, "err"); }
+};
+$("#btn-add-key").addEventListener("click", async () => {
+  const name = prompt("密钥名称（如：Claude Code 专用）", "新密钥");
+  if (name === null) return;
+  await api("/keys", { method: "POST", body: { name } });
+  toast("密钥已生成"); loadKeys();
+});
+
+/* ---------------- Playground ---------------- */
+
+let pgMessages = [];
+
+async function loadPlaygroundModels() {
+  try {
+    const keys = await api("/keys");
+    window._pgKey = (keys.find((k) => k.enabled) || {}).key || "";
+  } catch (e) { /* ignore */ }
+  // 模型列表 = 渠道模型 ∪ 别名
+  const aliasList = await api("/aliases");
+  const set = new Set(["auto"]);
+  CHANNELS.forEach((c) => c.models.forEach((m) => set.add(m)));
+  aliasList.forEach((a) => set.add(a.alias));
+  const sel = $("#pg-model");
+  const cur = sel.value;
+  sel.innerHTML = [...set].map((m) => `<option>${esc(m)}</option>`).join("");
+  if (cur) sel.value = cur;
+  $("#gw-url").textContent = location.origin + "/v1";
+}
+
+function pgRender() {
+  const box = $("#pg-messages");
+  box.innerHTML = pgMessages.map((m) => `
+    <div class="msg ${m.role}">${esc(m.content)}
+      ${m.route ? `<span class="route-chip">via ${esc(m.route)} · ${m.latency || ""}ms</span>` : ""}</div>`).join("");
+  box.scrollTop = box.scrollHeight;
+}
+
+$("#pg-clear").addEventListener("click", () => { pgMessages = []; pgRender(); });
+
+async function pgSend() {
+  const input = $("#pg-input");
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  const model = $("#pg-model").value;
+  const stream = $("#pg-stream").checked;
+  pgMessages.push({ role: "user", content: text });
+  pgRender();
+
+  const body = {
+    model,
+    messages: pgMessages.filter((m) => m.role !== "error").map((m) => ({ role: m.role, content: m.content })),
+    temperature: +$("#pg-temp").value || 0.7,
+    max_tokens: +$("#pg-maxtok").value || 1024,
+    stream,
+  };
+  const headers = { "Content-Type": "application/json" };
+  if (window._pgKey) headers["Authorization"] = "Bearer " + window._pgKey;
+
+  const t0 = performance.now();
+  try {
+    if (!stream) {
+      const resp = await fetch("/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(body) });
+      const data = await resp.json();
+      if (data.error) throw new Error(data.error.message || "上游错误");
+      pgMessages.push({
+        role: "assistant", content: data.choices?.[0]?.message?.content || "(空响应)",
+        route: decodeURIComponent(resp.headers.get("X-Route-Channel") || "") || null,
+        latency: Math.round(performance.now() - t0),
+      });
+    } else {
+      const msg = { role: "assistant", content: "", route: null, latency: null };
+      pgMessages.push(msg);
+      const resp = await fetch("/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(body) });
+      if (!resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        throw new Error(data.error?.message || `HTTP ${resp.status}`);
+      }
+      msg.route = resp.headers.get("X-Route-Channel");
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop();
+        for (const line of lines) {
+          const s = line.trim();
+          if (s.startsWith(":")) { // SSE 注释：渠道标识
+            const m = s.match(/^:\s*channel=(.+?)(?:\s+model=|$)/);
+            if (m && !msg.route) msg.route = m[1];
+            continue;
+          }
+          if (!s.startsWith("data:")) continue;
+          const payload = s.slice(5).trim();
+          if (payload === "[DONE]") continue;
+          try {
+            const obj = JSON.parse(payload);
+            if (obj.error) throw new Error(obj.error.message || "流式错误");
+            const delta = obj.choices?.[0]?.delta?.content || "";
+            msg.content += delta;
+            pgRender();
+          } catch (e) { if (e.message && !e.message.includes("JSON")) throw e; }
+        }
+      }
+      msg.latency = Math.round(performance.now() - t0);
+      pgRender();
+    }
+  } catch (e) {
+    pgMessages.push({ role: "error", content: "❌ " + e.message });
+    pgRender();
+  }
+}
+$("#pg-send").addEventListener("click", pgSend);
+$("#pg-input").addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") pgSend();
+});
+
+/* ---------------- 免费资源在线检索 ---------------- */
+
+$("#btn-free-search").addEventListener("click", async () => {
+  $("#modal-free-search").classList.remove("hidden");
+  $("#search-progress").textContent = "正在抓取源页面，最多约 30 秒…";
+  $("#search-results").innerHTML = "";
+  $("#search-summary").textContent = "";
+  const btn = $("#search-import");
+  btn.disabled = true;
+  try {
+    const r = await api("/free/search", { method: "POST" });
+    let html = "";
+    let total = 0, dup = 0;
+    for (const src of r.sources) {
+      html += `<div class="search-source">${src.ok ? "✅" : "❌"} ${esc(src.url)} ${src.ok ? `（解析出 ${src.items.length} 条）` : `— ${esc(src.error || "")}`}</div>`;
+      if (!src.ok) continue;
+      for (const it of src.items) {
+        total++;
+        if (it.existing) dup++;
+        // 默认只勾选：新条目 且 非"产品内积分"类（重复条目与积分类需要手动勾）
+        const checked = (it.kind === "points" || it.existing) ? "" : "checked";
+        const existingTag = it.existing ? `<span class="tag kind-tag">已有：${esc(it.existing)}</span>` : "";
+        const kindLabel = KIND_LABEL[it.kind] || it.kind;
+        html += `<label class="search-item">
+          <input type="checkbox" class="search-check" data-item='${esc(JSON.stringify(it))}' ${checked}>
+          <div class="min-w-0">
+            <b>${esc(it.name)}</b> <span class="tag kind-${it.kind}">${kindLabel}</span> ${existingTag}
+            <div class="muted">🎁 ${esc(it.quota || "-")}${it.checked ? ` · ${esc(it.checked)}` : ""}</div>
+            ${it.signup ? `<a class="free-link" href="${esc(it.signup)}" target="_blank" rel="noopener">官网/入口 ↗</a>` : ""}
+          </div>
+        </label>`;
+      }
+    }
+    $("#search-results").innerHTML = html || '<div class="empty">没有解析到任何条目</div>';
+    $("#search-summary").textContent = total ? `共 ${total} 条：新条目 ${total - dup}（已默认勾选，可取消），疑似已有 ${dup} 条与积分类（默认未勾选）。` : "";
+    btn.disabled = total === 0;
+  } catch (e) {
+    $("#search-progress").textContent = "检索失败：" + e.message;
+  } finally {
+    btn.disabled = false;
+    $("#search-progress").textContent = "";
+  }
+});
+
+$("#search-cancel").addEventListener("click", () => $("#modal-free-search").classList.add("hidden"));
+$("#search-import").addEventListener("click", async () => {
+  const items = $$("#search-results .search-check:checked").map((cb) => JSON.parse(cb.dataset.item));
+  if (!items.length) return toast("没有勾选任何条目", "err");
+  try {
+    const r = await api("/free/import", { method: "POST", body: { items } });
+    $("#modal-free-search").classList.add("hidden");
+    toast(`已导入 ${r.created.length} 条到自定义条目` + (r.skipped.length ? `，跳过 ${r.skipped.length} 条` : ""));
+    loadFree();
+  } catch (e) { toast("导入失败：" + e.message, "err"); }
+});
+
+/* ---------------- 渠道模型获取/验证 ---------------- */
+
+let PICKED = []; // [{id, free}]
+
+function pickerRender() {
+  const kw = ($("#picker-filter").value || "").toLowerCase().trim();
+  const list = PICKED.filter((m) => !kw || m.id.toLowerCase().includes(kw));
+  const freeKnown = PICKED.some((m) => m.free !== null);
+  $("#picker-info").textContent = `共 ${PICKED.length} 个模型` +
+    (freeKnown ? `，其中接口标记免费 ${PICKED.filter((m) => m.free === true).length} 个` : "（该接口未提供价格信息，无法自动判断免费）") +
+    (kw ? ` · 过滤后 ${list.length} 个` : "");
+  $("#picker-list").innerHTML = list.map((m) => `
+    <label class="picker-item">
+      <input type="checkbox" class="pk-check" data-id="${esc(m.id)}">
+      <span>${esc(m.id)}</span>
+      ${m.free === true ? '<span class="tag kind-keyless">免费</span>' : ""}
+      ${m.free === false ? '<span class="tag dim">付费</span>' : ""}
+    </label>`).join("") || '<div class="empty">无匹配项</div>';
+}
+
+function modalProbeBody() {
+  return {
+    name: "（获取模型）",
+    base_url: $("#ch-baseurl").value.trim(),
+    api_key: $("#ch-key").value,
+    models: $("#ch-models").value.split("\n").map((s) => s.trim()).filter(Boolean),
+    timeout: $("#ch-timeout").value === "" ? null : +$("#ch-timeout").value,
+  };
+}
+
+async function fetchModelsIntoPicker(editingId) {
+  const hint = $("#ch-models-hint");
+  hint.textContent = "正在拉取上游模型列表…";
+  try {
+    const r = editingId
+      ? await api(`/channels/${editingId}/fetch_models`, { method: "POST" })
+      : await api("/channels/__probe__/fetch_models", { method: "POST", body: modalProbeBody() });
+    PICKED = r.models || [];
+    if (!PICKED.length) { hint.textContent = "上游未返回任何模型"; return; }
+    hint.textContent = `已拉取 ${PICKED.length} 个模型`;
+    $("#ch-model-picker").classList.remove("hidden");
+    $("#picker-filter").value = "";
+    // 默认勾选：免费标记明确的免费模型；无价格信息时不默认勾选
+    PICKED.forEach((m) => (m._on = m.free === true));
+    pickerRender();
+    syncPickerChecks();
+  } catch (e) {
+    hint.textContent = "拉取失败：" + e.message;
+  }
+}
+
+function syncPickerChecks() {
+  const on = new Set(PICKED.filter((m) => m._on).map((m) => m.id));
+  $$("#picker-list .pk-check").forEach((cb) => (cb.checked = on.has(cb.dataset.id)));
+}
+
+$("#ch-fetch-models").addEventListener("click", async () => {
+  const editing = $("#ch-preset").dataset.editing;
+  if (editing) await fetchModelsIntoPicker(editing);
+  else await fetchModelsIntoPicker(null);
+});
+
+$("#ch-verify-models").addEventListener("click", async () => {
+  const models = $("#ch-models").value.split("\n").map((s) => s.trim()).filter(Boolean);
+  const hint = $("#ch-models-hint");
+  if (!models.length) { hint.textContent = "请先在模型列表里填写或获取模型"; return; }
+  if (models.length > 30) { hint.textContent = "最多验证 30 个模型，请精简列表"; return; }
+  hint.textContent = `正在实测 ${models.length} 个模型（每个发 1 token 最小对话）…`;
+  $("#ch-verify-results").classList.remove("hidden");
+  $("#ch-verify-results").innerHTML = '<div class="muted">验证中…</div>';
+  try {
+    const editing = $("#ch-preset").dataset.editing;
+    const r = editing
+      ? await api(`/channels/${editing}/verify_models`, { method: "POST", body: { models } })
+      : await api("/channels/__probe__/verify_models", { method: "POST", body: { ...modalProbeBody(), models } });
+    const rows = r.results.map((x) => `
+      <div class="verify-row ${x.ok ? "v-ok" : "v-err"}">
+        ${x.ok ? "✅" : "❌"} <code>${esc(x.model)}</code>
+        ${x.ok ? `可用 · ${x.latency_ms}ms` : esc(x.error || "不可用")}
+      </div>`).join("");
+    $("#ch-verify-results").innerHTML = `
+      <div class="row" style="margin-bottom:8px">
+        <b>实测结果：${r.ok_count}/${r.results.length} 可用</b>
+        <span class="spacer"></span>
+        <button class="btn small" id="verify-keep-ok">仅保留可用项</button>
+      </div>${rows}`;
+    hint.textContent = `验证完成：${r.ok_count} 个可用`;
+    $("#verify-keep-ok").addEventListener("click", () => {
+      const ok = r.results.filter((x) => x.ok).map((x) => x.model);
+      $("#ch-models").value = ok.join("\n");
+      toast(`已保留 ${ok.length} 个可用模型`);
+      $("#ch-verify-results").classList.add("hidden");
+    });
+  } catch (e) {
+    $("#ch-verify-results").innerHTML = `<div class="status-err">验证失败：${esc(e.message)}</div>`;
+    hint.textContent = "";
+  }
+});
+
+$("#picker-list").addEventListener("change", (e) => {
+  if (e.target.classList.contains("pk-check")) {
+    const m = PICKED.find((x) => x.id === e.target.dataset.id);
+    if (m) m._on = e.target.checked;
+  }
+});
+$("#picker-filter").addEventListener("input", () => { pickerRender(); syncPickerChecks(); });
+$("#picker-all-free").addEventListener("click", () => { PICKED.forEach((m) => (m._on = m.free === true)); pickerRender(); syncPickerChecks(); });
+$("#picker-all").addEventListener("click", () => { PICKED.forEach((m) => (m._on = true)); pickerRender(); syncPickerChecks(); });
+$("#picker-clear").addEventListener("click", () => { PICKED.forEach((m) => (m._on = false)); pickerRender(); syncPickerChecks(); });
+$("#picker-apply").addEventListener("click", () => {
+  const on = PICKED.filter((m) => m._on).map((m) => m.id);
+  // 合并：保留 textarea 里手填的、不在拉取列表中的项
+  const manual = $("#ch-models").value.split("\n").map((s) => s.trim()).filter(Boolean)
+    .filter((id) => !PICKED.some((m) => m.id === id));
+  const merged = [...new Set([...manual, ...on])];
+  $("#ch-models").value = merged.join("\n");
+  $("#ch-model-picker").classList.add("hidden");
+  toast(`已应用 ${on.length} 个模型` + (manual.length ? `（另保留手填 ${manual.length} 个）` : ""));
+});
+
+/* ---------------- 首次运行引导向导 ---------------- */
+
+let wzStep = 1, wzSel = null;
+
+async function maybeShowWizard() {
+  try {
+    const s = await api("/settings");
+    if (!s.onboarded) showWizard();
+  } catch (e) { /* ignore */ }
+}
+
+function showWizard() {
+  wzStep = 1; wzSel = null;
+  const provs = [
+    ...PRESETS.filter((p) => p.key !== "custom").map((p) => ({ type: "preset", ...p })),
+    ...FREE_CATALOG_CACHE.filter((e) => e.base_url).map((e) => ({ type: "free", label: e.name, base_url: e.base_url, models: e.models, icon: "🆓", hint: e.quota })),
+  ];
+  $("#wizard-providers").innerHTML = provs.map((p, i) => `
+    <label class="wprov" data-i="${i}">
+      <span class="wprov-icon">${p.icon || "🔌"}</span>
+      <span class="wprov-name">${esc(p.label)}</span>
+      <span class="muted">${esc((p.hint || p.notes || "").slice(0, 46))}</span>
+    </label>`).join("");
+  window._wzProviders = provs;
+  $$("#wizard-providers .wprov").forEach((el) => el.addEventListener("click", () => {
+    $$("#wizard-providers .wprov").forEach((x) => x.classList.remove("sel"));
+    el.classList.add("sel");
+    wzSel = provs[+el.dataset.i];
+  }));
+  wzGo(1);
+  $("#wizard").classList.remove("hidden");
+}
+
+function wzGo(n) {
+  wzStep = n;
+  $$(".wizard-pane").forEach((p) => p.classList.toggle("hidden", +p.dataset.pane !== n));
+  $$(".wstep").forEach((s) => s.classList.toggle("active", +s.dataset.step === n));
+  $("#wizard-back").classList.toggle("hidden", n === 1);
+  $("#wizard-next").textContent = n === 2 ? "创建渠道并完成" : n === 3 ? "完成" : "下一步";
+  if (n === 2 && wzSel) {
+    $("#wz-baseurl").value = wzSel.base_url || "";
+    $("#wz-name").value = wzSel.label || wzSel.name || "";
+    $("#wz-models").value = "";
+    $("#wz-key").value = "";
+    $("#wz-status").textContent = "";
+  }
+}
+
+$("#wizard-back").addEventListener("click", () => wzGo(Math.max(1, wzStep - 1)));
+$("#wizard-skip").addEventListener("click", async () => {
+  await api("/settings", { method: "PUT", body: { onboarded: true } });
+  $("#wizard").classList.add("hidden");
+});
+$("#wizard-next").addEventListener("click", async () => {
+  if (wzStep === 1) {
+    if (!wzSel) return toast("先选择一个服务商", "err");
+    wzGo(2);
+  } else if (wzStep === 2) {
+    const body = {
+      preset: wzSel.type === "preset" ? wzSel.key : "custom",
+      name: $("#wz-name").value || wzSel.label || "新渠道",
+      base_url: $("#wz-baseurl").value.trim(),
+      api_key: $("#wz-key").value,
+      models: $("#wz-models").value.split("\n").map((s) => s.trim()).filter(Boolean),
+    };
+    if (!body.base_url) return toast("接口地址不能为空", "err");
+    if (!body.models.length) return toast("至少需要一个模型（可点「自动获取模型」）", "err");
+    $("#wz-status").textContent = "创建中…";
+    try {
+      const ch = await api("/channels", { method: "POST", body });
+      CHANNELS.push(ch);
+      let msg = "✅ 渠道已创建";
+      try { // 顺手做一次连通测试
+        const t = await api(`/channels/${ch.id}/test`, { method: "POST" });
+        msg = t.ok ? `✅ 渠道已创建并测试通过（${t.latency_ms}ms）` : `⚠️ 渠道已创建，但测试未通过：${t.detail}`;
+      } catch (e) { /* 忽略 */ }
+      $("#wz-done-msg").textContent = msg;
+      await renderAccessBlocks(body.models[0], "#wz-access-card");
+      wzGo(3);
+    } catch (e) { $("#wz-status").textContent = "创建失败：" + e.message; }
+  } else {
+    await api("/settings", { method: "PUT", body: { onboarded: true } });
+    $("#wizard").classList.add("hidden");
+    switchView("channels");
+  }
+});
+
+$("#wz-fetch").addEventListener("click", async () => {
+  $("#wz-status").textContent = "正在拉取模型…";
+  try {
+    const r = await api("/channels/__probe__/fetch_models", {
+      method: "POST",
+      body: { name: "(向导)", base_url: $("#wz-baseurl").value.trim(), api_key: $("#wz-key").value, models: [] },
+    });
+    const ms = (r.models || []).map((m) => m.id);
+    if (!ms.length) { $("#wz-status").textContent = "上游未返回模型"; return; }
+    // 免费优先置顶
+    ms.sort((a, b) => 0);
+    const freeOnes = (r.models || []).filter((m) => m.free === true).map((m) => m.id);
+    $("#wz-models").value = (freeOnes.length ? freeOnes : ms).slice(0, 30).join("\n");
+    $("#wz-status").textContent = `拉取到 ${r.total} 个模型` +
+      (r.free_count ? `，已自动填入 ${freeOnes.length || Math.min(r.total, 30)} 个` + (freeOnes.length ? "免费模型" : "") : "，已填入前 30 个");
+  } catch (e) { $("#wz-status").textContent = "拉取失败：" + e.message; }
+});
+
+$("#wz-test").addEventListener("click", async () => {
+  $("#wz-status").textContent = "测试中…";
+  try {
+    const r = await api("/channels/__probe__/test", {
+      method: "POST",
+      body: { name: "(向导)", base_url: $("#wz-baseurl").value.trim(), api_key: $("#wz-key").value,
+              models: $("#wz-models").value.split("\n").map((s) => s.trim()).filter(Boolean) },
+    });
+    $("#wz-status").textContent = r.ok ? `✅ 连通成功 ${r.latency_ms}ms` : "❌ " + (r.detail || "").slice(0, 80);
+  } catch (e) { $("#wz-status").textContent = "测试失败：" + e.message; }
+});
+
+/* ---------------- 接入配置一键复制 ---------------- */
+
+function copyText(t) {
+  navigator.clipboard.writeText(t).then(() => toast("已复制到剪贴板"));
+}
+
+function accessBlocks(keyName, keyValue, model) {
+  const base = location.origin + "/v1";
+  return [
+    ["① 通用信息（ChatBox / NextChat / LobeChat 等）",
+     `Base URL：${base}\nAPI Key：${keyValue}\n模型名：${model || "auto"}`],
+    ["② 环境变量（Claude Code / Codex CLI 等）",
+     `set OPENAI_BASE_URL=${base}\nset OPENAI_API_KEY=${keyValue}`],
+    ["③ curl 自测命令",
+     `curl ${base}/chat/completions -H "Authorization: Bearer ${keyValue}" -H "Content-Type: application/json" -d "{\\"model\\":\\"${model || "auto\\"}","messages":[{"role":"user","content":"你好"}]}"`],
+    ["④ 供导入工具使用的 JSON",
+     JSON.stringify({ name: keyName, base_url: base, api_key: keyValue, model: model || "auto" }, null, 2)],
+  ];
+}
+
+async function renderAccessBlocks(model, target = "#access-blocks") {
+  let kv = (window._keys || []).find((k) => k.enabled);
+  if (!kv) {
+    try {
+      window._keys = await api("/keys");
+      kv = (window._keys || []).find((k) => k.enabled);
+    } catch (e) { /* 面板口令场景忽略 */ }
+  }
+  showAccessBlocksTo(kv ? kv.name : "默认密钥", kv ? kv.key : "（到 API Keys 页生成后复制）", model, target);
+}
+
+function showAccessBlocksTo(keyName, keyValue, model, target = "#access-blocks") {
+  if (target === "#access-blocks") $("#access-key-name").textContent = keyName;
+  $(target).innerHTML = accessBlocks(keyName, keyValue, model).map(([title, text]) => `
+    <div class="access-block">
+      <div class="row" style="margin-bottom:4px"><b>${title}</b>
+        <span class="spacer"></span>
+        <button class="btn small" onclick='copyText(${JSON.stringify(text)})'>复制</button>
+      </div>
+      <pre class="code" style="margin:0">${esc(text)}</pre>
+    </div>`).join("");
+}
+
+function showAccessBlocks(keyName, keyValue, model) {
+  showAccessBlocksTo(keyName, keyValue, model, "#access-blocks");
+  $("#modal-access").classList.remove("hidden");
+}
+
+/* ---------------- 免费资源 ---------------- */
+
+let FREE = [];
+
+function timeAgo(ts) {
+  if (!ts) return "";
+  const s = Math.max(1, Math.floor(Date.now() / 1000 - ts));
+  if (s < 60) return s + " 秒前";
+  if (s < 3600) return Math.floor(s / 60) + " 分钟前";
+  if (s < 86400) return Math.floor(s / 3600) + " 小时前";
+  return Math.floor(s / 86400) + " 天前";
+}
+
+function freeResultHTML(r) {
+  if (!r) return '<div class="free-result dim">尚未测试</div>';
+  const when = timeAgo(r.ts);
+  if (r.ok) {
+    return `<div class="free-result status-ok">✅ ${r.mode === "probe" ? "地址可达" : "测试通过"} · ${r.latency_ms}ms · ${esc(when)}<span class="dim"> ${esc(r.detail || "")}</span></div>`;
+  }
+  return `<div class="free-result status-err">❌ 失败 · ${esc(when)}<span class="dim"> ${esc(r.detail || "")}</span></div>`;
+}
+
+const KIND_LABEL = { tier: "免费层", limited: "限时免费", keyless: "免 Key 公益" };
+
+async function loadFree() {
+  FREE = await api("/free/list");
+  FREE_CATALOG_CACHE = FREE;
+  const okCount = FREE.filter((e) => e.result && e.result.ok).length;
+  $("#free-summary").textContent = FREE.length ? `共 ${FREE.length} 条，最近测速通过 ${okCount} 条。` : "";
+  $("#free-list").innerHTML = FREE.map((e) => {
+    const kindTag = `<span class="tag kind-${e.kind}">${KIND_LABEL[e.kind] || "免费层"}</span>`;
+    const keyTag = e.needs_key ? '<span class="tag">需注册 Key</span>' : '<span class="tag kind-keyless">免 Key</span>';
+    const customTag = e.custom ? '<span class="tag kind-tag">自定义</span>' : "";
+    const checked = `<span class="dim">额度核对：${esc(e.checked || "-")}</span>`;
+    const signup = e.signup ? `<a class="free-link" href="${esc(e.signup)}" target="_blank" rel="noopener">官网/注册 ↗</a>` : "";
+    const keyInput = e.needs_key && e.base_url
+      ? `<input type="password" class="free-key" data-id="${e.id}" placeholder="粘贴 API Key（留空只测地址可达）">` : "";
+    return `<div class="panel free-card" data-id="${e.id}">
+      <div class="free-head">
+        <b>${esc(e.name)}</b> ${kindTag} ${keyTag} ${customTag}
+        <span class="spacer"></span>
+        ${signup}
+        <button class="btn small" onclick="freeTest('${e.id}')">测试</button>
+        ${e.base_url ? `<button class="btn small primary" onclick="freeAddChannel('${e.id}')">添加为渠道</button>` : ""}
+        ${e.custom ? `<button class="btn small" onclick="freeEditCustom('${e.id}')">编辑</button>
+        <button class="btn small danger" onclick="freeDelCustom('${e.id}')">删除</button>` : ""}
+      </div>
+      <div class="free-quota">🎁 ${esc(e.quota || "-")} ${checked}</div>
+      ${e.notes ? `<div class="muted">${esc(e.notes)}</div>` : ""}
+      <div class="free-models">${e.models.map((m) => `<span class="tag">${esc(m)}</span>`).join("")}</div>
+      ${keyInput}
+      ${freeResultHTML(e.result)}
+    </div>`;
+  }).join("") || '<div class="empty">目录为空</div>';
+}
+
+async function freeTest(id) {
+  const keyInput = document.querySelector(`.free-key[data-id="${id}"]`);
+  const key = keyInput ? keyInput.value.trim() : "";
+  const card = document.querySelector(`.free-card[data-id="${id}"]`);
+  const resBox = card.querySelector(".free-result");
+  if (resBox) resBox.outerHTML = '<div class="free-result dim">测试中，请稍候…</div>';
+  try {
+    const r = await api("/free/test", { method: "POST", body: { id, api_key: key }, timeout: 45000 });
+    const entry = FREE.find((x) => x.id === id);
+    if (entry) entry.result = r;
+    const box = card.querySelector(".free-result");
+    box.outerHTML = freeResultHTML(r);
+  } catch (e) {
+    const box = card.querySelector(".free-result");
+    if (box) box.outerHTML = `<div class="free-result status-err">❌ ${esc(e.message)}</div>`;
+  }
+}
+
+$("#btn-free-test-all").addEventListener("click", async () => {
+  const btn = $("#btn-free-test-all");
+  btn.disabled = true;
+  btn.textContent = "测速中 0/" + FREE.length;
+  for (const e of FREE) {
+    btn.textContent = `测速中 ${FREE.indexOf(e) + 1}/${FREE.length}`;
+    await freeTest(e.id);
+  }
+  btn.disabled = false;
+  btn.textContent = "⚡ 全部测速";
+  toast("全部测速完成");
+});
+
+function freeAddChannel(id) {
+  const e = FREE.find((x) => x.id === id);
+  if (!e) return;
+  if (!e.base_url) { toast("该条目接口地址未配置，先点「编辑」补全 base_url", "err"); return; }
+  openChannelModal(null);
+  $("#ch-preset").value = "custom";
+  $("#ch-name").value = e.name;
+  $("#ch-baseurl").value = e.base_url;
+  $("#ch-models").value = e.models.join("\n");
+  $("#ch-note").value = `来自免费目录（${e.quota || "额度以官网为准"}）`;
+  $("#channel-modal-title").textContent = "从免费目录添加渠道";
+  if (!e.needs_key) toast("免 Key 服务：直接点「保存」即可");
+}
+
+function openFreeCustomModal(entry) {
+  window._editingFreeId = entry ? entry.id : "";
+  $("#free-custom-modal-title").textContent = entry ? "编辑自定义条目" : "自定义免费服务条目";
+  $("#fc-name").value = entry ? entry.name : "";
+  $("#fc-baseurl").value = entry ? (entry.base_url || "") : "";
+  $("#fc-models").value = entry ? entry.models.join("\n") : "";
+  $("#fc-needskey").checked = entry ? !!entry.needs_key : true;
+  $("#fc-kind").value = entry ? (entry.kind || "tier") : "tier";
+  $("#fc-quota").value = entry ? (entry.quota || "") : "";
+  $("#fc-signup").value = entry ? (entry.signup || "") : "";
+  $("#fc-notes").value = entry ? (entry.notes || "") : "";
+  $("#fc-err").textContent = "";
+  $("#modal-free-custom").classList.remove("hidden");
+}
+window.freeEditCustom = (id) => openFreeCustomModal(FREE.find((x) => x.id === id));
+
+$("#btn-free-add-custom").addEventListener("click", () => openFreeCustomModal(null));
+$("#fc-cancel").addEventListener("click", () => $("#modal-free-custom").classList.add("hidden"));
+$("#fc-save").addEventListener("click", async () => {
+  const body = {
+    name: $("#fc-name").value,
+    base_url: $("#fc-baseurl").value,
+    models: $("#fc-models").value.split("\n").map((s) => s.trim()).filter(Boolean),
+    needs_key: $("#fc-needskey").checked,
+    kind: $("#fc-kind").value,
+    quota: $("#fc-quota").value,
+    signup: $("#fc-signup").value,
+    notes: $("#fc-notes").value,
+  };
+  try {
+    if (window._editingFreeId) {
+      body.touch_checked = true;
+      await api(`/free/custom/${window._editingFreeId}`, { method: "PUT", body });
+    } else {
+      await api("/free/custom", { method: "POST", body });
+    }
+    $("#modal-free-custom").classList.add("hidden");
+    toast("条目已保存"); loadFree();
+  } catch (e) { $("#fc-err").textContent = e.message; }
+});
+window.freeDelCustom = async (id) => {
+  if (!confirm("删除该自定义条目？")) return;
+  await api(`/free/custom/${id}`, { method: "DELETE" });
+  toast("已删除"); loadFree();
+};
+window.freeTest = freeTest;
+window.freeAddChannel = freeAddChannel;
+
+/* ---------------- 设置 ---------------- */
+
+async function loadSettings() {
+  const s = await api("/settings");
+  $("#set-port").value = s.port;
+  $("#set-host").value = s.host;
+  $("#set-autostart").checked = !!s.autostart;
+  $("#set-tray").checked = !!s.tray_on_close;
+  $("#set-auth").checked = !!s.auth_required;
+  $("#set-timeout").value = s.timeout_seconds;
+  $("#set-ctimeout").value = s.connect_timeout;
+  $("#set-cool-fails").value = s.cooldown_failures;
+  $("#set-cool-sec").value = s.cooldown_seconds;
+  $("#set-sources").value = (s.free_sources || []).join("\n");
+  $("#gw-url").textContent = `${location.protocol}//${s.host === "0.0.0.0" ? location.hostname : s.host}:${s.port}/v1`;
+}
+
+$("#btn-clear-pwd").addEventListener("click", async () => {
+  await api("/settings", { method: "PUT", body: { clear_admin_password: true } });
+  toast("面板口令已清除，刷新后无需登录");
+});
+/* ---------------- 备份与恢复 ---------------- */
+
+$("#btn-backup-export").addEventListener("click", async () => {
+  if (!confirm("导出备份文件？注意：文件包含明文 API Key，请妥善保管。")) return;
+  try {
+    const cfg = await api("/backup?sanitize=false");
+    const blob = new Blob([JSON.stringify(cfg, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    const d = new Date();
+    a.href = URL.createObjectURL(blob);
+    a.download = `ZhuanJia-backup-${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    $("#backup-msg").textContent = "已导出 " + a.download;
+  } catch (e) { $("#backup-msg").textContent = "导出失败：" + e.message; }
+});
+
+$("#btn-backup-import").addEventListener("change", async (e) => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (!f) return;
+  try {
+    const cfg = JSON.parse(await f.text());
+    if (!confirm("导入将覆盖当前渠道/路由/密钥/免费条目配置，确定继续？")) return;
+    const r = await api("/restore", { method: "POST", body: { config: cfg } });
+    $("#backup-msg").textContent = `已恢复：渠道 ${r.channels} · 规则 ${r.aliases} · 密钥 ${r.api_keys} · 免费 ${r.free_custom}`;
+    toast("恢复成功，即将刷新页面");
+    setTimeout(() => location.reload(), 1200);
+  } catch (err) {
+    $("#backup-msg").textContent = "导入失败：" + err.message;
+    toast("导入失败：" + err.message, "err");
+  }
+});
+
+$("#btn-save-settings").addEventListener("click", async () => {
+  const body = {
+    port: +$("#set-port").value,
+    host: $("#set-host").value,
+    auth_required: $("#set-auth").checked,
+    autostart: $("#set-autostart").checked,
+    tray_on_close: $("#set-tray").checked,
+    free_sources: $("#set-sources").value,
+    timeout_seconds: +$("#set-timeout").value,
+    connect_timeout: +$("#set-ctimeout").value,
+    cooldown_failures: +$("#set-cool-fails").value,
+    cooldown_seconds: +$("#set-cool-sec").value,
+  };
+  const pwd = $("#set-adminpwd").value;
+  if (pwd) body.admin_password = pwd;
+  const r = await api("/settings", { method: "PUT", body });
+  $("#settings-msg").textContent = "已保存" + (r.restart_required ? " · 端口/地址修改需重启程序生效" : "");
+  toast("设置已保存");
+  setTimeout(() => ($("#settings-msg").textContent = ""), 4000);
+});
+
+/* ---------------- 启动 ---------------- */
+
+async function boot() {
+  try {
+    PRESETS = await api("/presets");
+    CHANNELS = await api("/channels");
+  } catch (e) { return; } // 401 已弹出登录
+  fillPresetSelect();
+  fillChannelFilter();
+  $("#gw-url").textContent = location.origin + "/v1";
+  switchView("dashboard");
+  setInterval(() => {
+    if ($(".view:not(.hidden)")?.dataset.view === "dashboard") loadOverview();
+  }, 30000);
+}
+
+$("#login-btn").addEventListener("click", () => tryLogin($("#login-pwd").value).catch(() => $("#login-err").classList.remove("hidden")));
+$("#login-pwd").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#login-btn").click(); });
+
+(async () => {
+  // 探测是否需要登录：请求一个只读接口
+  try {
+    const r = await fetch("/admin/api/presets", { headers: ADMIN_TOKEN ? { "X-Admin-Token": ADMIN_TOKEN } : {} });
+    if (r.status === 401) { showLogin(); return; }
+    PRESETS = await r.json();
+    CHANNELS = await api("/channels");
+    fillPresetSelect();
+    fillChannelFilter();
+    $("#gw-url").textContent = location.origin + "/v1";
+    switchView("dashboard");
+    api("/free/list").then((l) => { FREE_CATALOG_CACHE = l; }).catch(() => {});
+    maybeShowWizard();
+    setInterval(() => {
+      if ($(".view:not(.hidden)")?.dataset.view === "dashboard") loadOverview();
+    }, 30000);
+  } catch (e) {
+    showLogin();
+  }
+})();

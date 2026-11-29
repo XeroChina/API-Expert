@@ -1,0 +1,94 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "tests/**", "*.md"]
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Portable
+    runs-on: windows-latest
+
+    steps:
+    - name: Checkout source
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install pyinstaller uvicorn fastapi pydantic pystray pillow requests httpx
+
+    - name: Generate icons
+      run: python -I scripts/make_icon.py
+      shell: pwsh
+
+    - name: Build ZhuanJia (onedir → dist/Program/ZhuanJia/)
+      run: |
+        pyinstaller --noconfirm --clean --onedir --noconsole --name ZhuanJia `
+          --icon assets/zhuanjia.ico `
+          --add-data "dashboard;dashboard" --add-data "assets;assets" `
+          --collect-all uvicorn --collect-all pystray --hidden-import certifi run.py
+      shell: pwsh
+
+    - name: Build API-Expert Launcher (onefile → dist/API-Expert.exe)
+      run: |
+        pyinstaller --noconfirm --clean --onefile --noconsole --name API-Expert `
+          --icon assets/zhuanjia.ico launcher.py
+      shell: pwsh
+
+    - name: Assemble portable layout
+      run: |
+        $dist = "$env:GITHUB_WORKSPACE\dist"
+        New-Item -ItemType Directory -Path "$dist\Program" -Force | Out-Null
+        New-Item -ItemType Directory -Path "$dist\Data" -Force | Out-Null
+
+        # 移动主程序到 Program/ZhuanJia/
+        Move-Item -Path "$dist\ZhuanJia" -Destination "$dist\Program\ZhuanJia" -Force
+
+        # 创建 portable 标志
+        New-Item -ItemType File -Path "$dist\portable" -Force | Out-Null
+
+        # 清理临时目录
+        Remove-Item -Recurse -Force "$env:GITHUB_WORKSPACE\build" -ErrorAction SilentlyContinue
+
+        # 验证结构
+        Write-Host "==> Portable 目录结构："
+        Get-ChildItem "$dist" -Recurse | Where-Object { -not $_.PSIsContainer } | ForEach-Object {
+          $rel = $_.FullName.Replace("$dist\", "")
+          "{0,-50} {1,10:N0} bytes" -f $rel, $_.Length
+        } | Format-Table -AutoSize
+      shell: pwsh
+
+    - name: Upload build artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: API-Expert-Windows-x64
+        path: dist/
+        retention-days: 14
+        if-no-files-found: error
+
+    - name: Package zip for release
+      if: github.event_name == 'release'
+      run: |
+        $tag = $env:GITHUB_REF_NAME
+        $zipName = "API-Expert-Portable-${tag}-win-x64.zip"
+        Compress-Archive -Path "dist\*" -DestinationPath "$zipName" -Force
+      shell: pwsh
+
+    - name: Upload to GitHub Release
+      if: github.event_name == 'release'
+      uses: softprops/action-gh-release@v2
+      with:
+        files: API-Expert-Portable-${{ github.event.release.tag_name }}-win-x64.zip

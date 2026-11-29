@@ -1,0 +1,121 @@
+# -*- coding: utf-8 -*-
+"""系统托盘：pystray + Pillow 生成图标；开机自启通过 HKCU Run 键。"""
+import ctypes
+import os
+import sys
+import threading
+import webbrowser
+
+from . import APP_NAME
+from . import store as store_mod
+
+RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_VALUE_NAME = "ZhuanJia"
+
+
+def current_exe_command() -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    return f'"{sys.executable}" "{store_mod.app_dir()}"'
+
+
+def get_autostart() -> bool:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH) as key:
+            winreg.QueryValueEx(key, RUN_VALUE_NAME)
+            return True
+    except OSError:
+        return False
+
+
+def set_autostart(enable: bool):
+    try:
+        import winreg
+        if enable:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.SetValueEx(key, RUN_VALUE_NAME, 0, winreg.REG_SZ, current_exe_command())
+        else:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                    winreg.DeleteValue(key, RUN_VALUE_NAME)
+            except FileNotFoundError:
+                pass
+        return True
+    except OSError:
+        return False
+
+
+def _icon_image():
+    from PIL import Image, ImageDraw
+    size = 64
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    # 砖块意象：深蓝底 + 砖色方块 + 路由连线
+    d.rounded_rectangle([2, 2, size - 2, size - 2], radius=14, fill=(43, 30, 24, 255))
+    d.rounded_rectangle([8, 22, 30, 42], radius=4, fill=(196, 90, 62, 255))
+    d.rounded_rectangle([34, 22, 56, 42], radius=4, fill=(212, 116, 84, 255))
+    d.line([(30, 32), (34, 32)], fill=(240, 200, 170, 255), width=3)
+    d.line([(16, 22), (16, 14), (48, 14), (48, 22)], fill=(96, 165, 250, 255), width=3)
+    return img
+
+
+class TrayApp:
+    """驻留托盘时的图标。菜单：显示主窗口 / 打开管理面板 / 退出。"""
+
+    def __init__(self, port: int, on_show=None, on_quit=None):
+        self.port = port
+        self.on_show = on_show
+        self.on_quit = on_quit
+        self.icon = None
+        self._ready = threading.Event()
+
+    def start(self):
+        try:
+            import pystray
+        except Exception:
+            return False
+        try:
+            self.icon = pystray.Icon(
+                "ZhuanJia",
+                icon=_icon_image(),
+                title=f"{APP_NAME} · 端口 {self.port}",
+                menu=pystray.Menu(
+                    pystray.MenuItem("显示主窗口", self._show, default=True),
+                    pystray.MenuItem("打开管理面板", self._open_dashboard),
+                    pystray.MenuItem("退出（停止服务）", self._quit),
+                ),
+            )
+            threading.Thread(target=self.icon.run, daemon=True).start()
+            self._ready.wait(timeout=3)
+            return True
+        except Exception:
+            return False
+
+    def _show(self, *a):
+        if self.on_show:
+            self.on_show()
+
+    def _open_dashboard(self, *a):
+        webbrowser.open(f"http://127.0.0.1:{self.port}/admin")
+
+    def _quit(self, *a):
+        if self.on_quit:
+            self.on_quit()
+        else:
+            os._exit(0)
+
+    def notify(self, title: str, message: str):
+        try:
+            if self.icon and self.icon.HAS_NOTIFICATION:
+                self.icon.notify(message, title)
+        except Exception:
+            pass
+
+
+def fatal_dialog(message: str):
+    """无控制台模式下的启动失败弹窗。"""
+    try:
+        ctypes.windll.user32.MessageBoxW(0, message, f"{APP_NAME} 启动失败", 0x10)
+    except Exception:
+        pass

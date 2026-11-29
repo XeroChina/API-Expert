@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>API砖家 ZhuanJia · 管理面板</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%23131735'/><rect x='8' y='24' width='22' height='16' rx='4' fill='%23c45a3e'/><rect x='34' y='24' width='22' height='16' rx='4' fill='%23d47454'/><path d='M30 32h4' stroke='%23f0c8aa' stroke-width='4'/><path d='M18 24V14h28v10' stroke='%2360a5fa' stroke-width='4' fill='none'/></svg>">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="login-mask" class="login-mask hidden">
+  <div class="login-card">
+    <h2>🔐 管理面板已加密</h2>
+    <p>请输入管理口令登录</p>
+    <input type="password" id="login-pwd" placeholder="管理口令">
+    <button id="login-btn" class="btn primary">登 录</button>
+    <p class="login-err hidden" id="login-err">口令错误，请重试</p>
+  </div>
+</div>
+
+<div class="layout">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo">🧱</div>
+      <div>
+        <div class="brand-name">API砖家</div>
+        <div class="brand-sub">ZhuanJia 本地智能网关</div>
+      </div>
+    </div>
+    <nav id="nav">
+      <a data-view="dashboard" class="active">📊 仪表盘</a>
+      <a data-view="channels">🔌 渠道管理</a>
+      <a data-view="routes">🧭 路由规则</a>
+      <a data-view="logs">📋 请求日志</a>
+      <a data-view="keys">🔑 API Keys</a>
+      <a data-view="free">🆓 免费资源</a>
+      <a data-view="playground">💬 Playground</a>
+      <a data-view="settings">⚙️ 设置</a>
+      <a data-view="guide">📖 使用指南</a>
+    </nav>
+    <div class="sidebar-foot">
+      <div id="gateway-status" class="gw-status">● 运行中</div>
+      <div class="ver">API砖家 ZhuanJia v1.1.0</div>
+      <button id="theme-toggle" class="theme-toggle" title="切换明/暗主题">🌙</button>
+    </div>
+  </aside>
+
+  <main id="main">
+    <!-- 仪表盘 -->
+    <section class="view" data-view="dashboard">
+      <h1>仪表盘</h1>
+      <div class="cards">
+        <div class="card"><div class="card-num" id="st-total">-</div><div class="card-label">24h 请求总数</div></div>
+        <div class="card"><div class="card-num" id="st-rate">-</div><div class="card-label">成功率</div></div>
+        <div class="card"><div class="card-num" id="st-tokens">-</div><div class="card-label">24h Token 用量</div></div>
+        <div class="card"><div class="card-num" id="st-latency">-</div><div class="card-label">平均延迟</div></div>
+        <div class="card"><div class="card-num" id="st-channels">-</div><div class="card-label">启用渠道 / 总数</div></div>
+      </div>
+      <div class="grid-2">
+        <div class="panel">
+          <h3>24 小时请求趋势</h3>
+          <div class="chart-box"><canvas id="chart-trend"></canvas></div>
+        </div>
+        <div class="panel">
+          <h3>渠道请求分布（24h）</h3>
+          <div class="chart-box"><canvas id="chart-channel"></canvas></div>
+        </div>
+      </div>
+      <div class="panel">
+        <h3>最近请求</h3>
+        <table class="tbl" id="recent-table">
+          <thead><tr><th>时间</th><th>模型</th><th>渠道</th><th>状态</th><th>延迟</th><th>Tokens</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 渠道管理 -->
+    <section class="view hidden" data-view="channels">
+      <div class="view-head">
+        <h1>渠道管理</h1>
+        <button class="btn primary" id="btn-add-channel">＋ 添加渠道</button>
+      </div>
+      <div class="panel">
+        <table class="tbl" id="channel-table">
+          <thead><tr>
+            <th>启停</th><th>名称</th><th>接口地址</th><th>模型</th><th>优先级</th><th>权重</th><th>状态</th><th>操作</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+        <div id="channel-empty" class="empty hidden">还没有渠道。点击右上角「添加渠道」，选择一个预设服务商并填入 API Key 即可。</div>
+      </div>
+    </section>
+
+    <!-- 路由规则 -->
+    <section class="view hidden" data-view="routes">
+      <div class="view-head">
+        <h1>路由规则</h1>
+        <button class="btn primary" id="btn-add-alias">＋ 新建规则</button>
+      </div>
+      <div class="panel">
+        <h3>全局路由策略</h3>
+        <p class="muted">决定同一模型存在多个候选渠道时的调度方式；请求失败自动降级到下一候选。</p>
+        <div class="row">
+          <select id="strategy-select">
+            <option value="priority">优先级顺序（小数字优先，失败自动切换）</option>
+            <option value="round_robin">轮询均衡（依次分发）</option>
+            <option value="weighted">权重随机（按权重比例分发）</option>
+          </select>
+          <span class="chip" id="strategy-saved">已保存</span>
+        </div>
+      </div>
+      <div class="panel">
+        <h3>模型别名 / 降级链</h3>
+        <p class="muted">把一个模型名映射到多个渠道的实际模型，形成降级链。链上渠道失败会自动尝试下一个。</p>
+        <div id="alias-list"></div>
+        <div id="alias-empty" class="empty hidden">暂无路由规则。例：别名 <code>gpt-4o</code> → [OpenAI/gpt-4o → DeepSeek/deepseek-chat]，第一个失败自动切到第二个。</div>
+      </div>
+    </section>
+
+    <!-- 请求日志 -->
+    <section class="view hidden" data-view="logs">
+      <div class="view-head">
+        <h1>请求日志</h1>
+        <button class="btn danger" id="btn-clear-logs">清空日志</button>
+      </div>
+      <div class="panel">
+        <div class="filters">
+          <select id="log-status"><option value="">全部状态</option><option value="success">成功</option><option value="error">失败</option></select>
+          <select id="log-channel"><option value="">全部渠道</option></select>
+          <input id="log-model" placeholder="按模型过滤">
+          <input id="log-q" placeholder="搜索错误/模型/渠道">
+          <button class="btn" id="btn-log-refresh">查询</button>
+        </div>
+        <table class="tbl" id="log-table">
+          <thead><tr><th>时间</th><th>模型</th><th>渠道</th><th>状态</th><th>状态码</th><th>延迟</th><th>流式</th><th>Tokens</th><th>错误信息</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <div class="pager">
+          <button class="btn" id="log-prev">上一页</button>
+          <span id="log-page-info">-</span>
+          <button class="btn" id="log-next">下一页</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- API Keys -->
+    <section class="view hidden" data-view="keys">
+      <div class="view-head">
+        <h1>API Keys</h1>
+        <button class="btn primary" id="btn-add-key">＋ 生成密钥</button>
+      </div>
+      <div class="panel">
+        <p class="muted">客户端访问本网关时使用的密钥（Bearer）。网关地址：<code id="gw-url">-</code></p>
+        <table class="tbl" id="key-table">
+          <thead><tr><th>名称</th><th>密钥</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 免费资源 -->
+    <section class="view hidden" data-view="free">
+      <div class="view-head">
+        <h1>免费资源</h1>
+        <div class="row">
+          <button class="btn accent-cyan" id="btn-free-search">🌐 在线检索最新资源</button>
+          <button class="btn" id="btn-free-test-all">⚡ 全部测速</button>
+          <button class="btn primary" id="btn-free-add-custom">＋ 自定义条目</button>
+        </div>
+      </div>
+      <div class="panel">
+        <p class="muted">内置 19 条已知免费额度服务（核对于 2026-11-28）。点「🌐 在线检索」手动抓取最新免费额度信息并勾选导入；平时不联网。<span id="free-summary"></span></p>
+      </div>
+      <div id="free-list"></div>
+    </section>
+
+    <!-- 在线检索弹窗 -->
+    <div class="modal-mask hidden" id="modal-free-search">
+      <div class="modal" style="width:760px">
+        <h2>🌐 在线检索最新免费资源</h2>
+        <div id="search-progress" class="muted" style="margin-bottom:12px">正在抓取源页面…</div>
+        <div id="search-results" style="max-height:52vh;overflow-y:auto"></div>
+        <div class="modal-foot">
+          <span class="muted" id="search-summary"></span>
+          <span class="spacer"></span>
+          <button class="btn" id="search-cancel">取消</button>
+          <button class="btn primary" id="search-import">导入所选</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 自定义免费条目弹窗 -->
+    <div class="modal-mask hidden" id="modal-free-custom">
+      <div class="modal">
+        <h2 id="free-custom-modal-title">自定义免费服务条目</h2>
+        <div class="form-grid">
+          <label>名称</label><input id="fc-name" placeholder="如：某公益站">
+          <label>类别</label>
+          <select id="fc-kind">
+            <option value="tier">免费层</option>
+            <option value="limited">限时免费</option>
+            <option value="keyless">免 Key 公益</option>
+            <option value="points">产品内积分</option>
+          </select>
+          <label>接口地址 base_url</label><input id="fc-baseurl" placeholder="https://example.com/v1（暂未查到可先留空）">
+          <label>模型列表</label><textarea id="fc-models" rows="3" placeholder="每行一个模型名"></textarea>
+          <label>是否需要 Key</label><label class="chk"><input type="checkbox" id="fc-needskey" checked> 需要注册 API Key</label>
+          <label>额度说明</label><input id="fc-quota" placeholder="如：每天 200 次免费">
+          <label>注册链接</label><input id="fc-signup" placeholder="https://...">
+          <label>备注</label><input id="fc-notes" placeholder="可选">
+        </div>
+        <div class="modal-foot">
+          <span class="muted" id="fc-err"></span>
+          <span class="spacer"></span>
+          <button class="btn" id="fc-cancel">取消</button>
+          <button class="btn primary" id="fc-save">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Playground -->
+    <section class="view hidden" data-view="playground">
+      <div class="view-head"><h1>Playground 在线测试</h1></div>
+      <div class="panel pg-panel">
+        <div class="row pg-bar">
+          <label>模型 <select id="pg-model"></select></label>
+          <label>温度 <input type="number" id="pg-temp" value="0.7" min="0" max="2" step="0.1" style="width:64px"></label>
+          <label>最大输出 <input type="number" id="pg-maxtok" value="1024" min="16" step="16" style="width:76px"></label>
+          <label class="chk"><input type="checkbox" id="pg-stream" checked> 流式</label>
+          <button class="btn danger" id="pg-clear">清空会话</button>
+        </div>
+        <div id="pg-messages" class="pg-messages"></div>
+        <div class="pg-input-row">
+          <textarea id="pg-input" rows="3" placeholder="输入消息，Ctrl+Enter 发送…（流式打字机效果可直观验证降级链是否生效）"></textarea>
+          <button class="btn primary" id="pg-send">发 送</button>
+        </div>
+        <div class="pg-route-info muted" id="pg-route-info"></div>
+      </div>
+    </section>
+
+    <!-- 设置 -->
+    <section class="view hidden" data-view="settings">
+      <h1>设置</h1>
+      <div class="panel">
+        <h3>服务</h3>
+        <div class="form-grid">
+          <label>监听端口</label><input type="number" id="set-port" min="1" max="65535">
+          <label>监听地址</label>
+          <select id="set-host">
+            <option value="127.0.0.1">127.0.0.1（仅本机，推荐）</option>
+            <option value="0.0.0.0">0.0.0.0（局域网开放，注意安全）</option>
+          </select>
+          <label>开机自启</label><label class="chk"><input type="checkbox" id="set-autostart"> 随 Windows 登录启动</label>
+          <label>关闭窗口行为</label><label class="chk"><input type="checkbox" id="set-tray"> 关闭主窗口时最小化到托盘（不勾选则完全退出并停止服务）</label>
+        </div>
+      </div>
+      <div class="panel">
+        <h3>网关鉴权</h3>
+        <div class="form-grid">
+          <label>要求 API Key</label><label class="chk"><input type="checkbox" id="set-auth"> 关闭后任何客户端都能直连（仅建议本机调试时关闭）</label>
+          <label>面板管理口令</label>
+          <div class="row"><input type="password" id="set-adminpwd" placeholder="留空表示不修改；设置后打开面板需登录"><button class="btn" id="btn-clear-pwd">清除口令</button></div>
+        </div>
+      </div>
+      <div class="panel">
+        <h3>路由与容错</h3>
+        <div class="form-grid">
+          <label>上游超时（秒）</label><input type="number" id="set-timeout" min="5" max="600">
+          <label>连接超时（秒）</label><input type="number" id="set-ctimeout" min="1" max="60">
+          <label>熔断阈值（连续失败次数）</label><input type="number" id="set-cool-fails" min="1" max="20">
+          <label>熔断冷却时长（秒）</label><input type="number" id="set-cool-sec" min="5" max="600">
+        </div>
+      </div>
+      <div class="panel">
+        <h3>免费资源检索源</h3>
+        <p class="muted">「免费资源 → 在线检索」手动触发时抓取的源地址，每行一个（支持 aihot 式网页或 JSON 目录格式）。</p>
+        <textarea id="set-sources" rows="4" style="width:100%" placeholder="https://aihot.news/free-tokens"></textarea>
+      </div>
+      <div class="row"><button class="btn primary" id="btn-save-settings">保存设置</button><span id="settings-msg" class="muted"></span></div>
+      <div class="panel" style="margin-top:16px">
+        <h3>备份与恢复</h3>
+        <p class="muted">导出全部渠道/路由规则/密钥/免费条目为 JSON 文件；恢复时自动合并（导出时可选脱敏渠道 Key）。</p>
+        <div class="row">
+          <button class="btn" id="btn-backup-export">📤 导出备份</button>
+          <label class="btn" style="display:inline-flex;align-items:center">📥 导入恢复
+            <input type="file" id="btn-backup-import" accept=".json" style="display:none">
+          </label>
+          <span class="muted" id="backup-msg"></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 使用指南 -->
+    <section class="view hidden" data-view="guide">
+      <h1>使用指南</h1>
+      <div class="panel">
+        <h3>三步开始</h3>
+        <ol class="guide-list">
+          <li><b>添加渠道</b>：「渠道管理 → 添加渠道」，选择服务商预设（OpenAI / DeepSeek / Kimi / 智谱 / 通义 / 硅基流动 / OpenRouter / Gemini / Ollama / 自定义中转站），填入 API Key 与模型名。</li>
+          <li><b>（可选）配置降级链</b>：「路由规则」中把常用模型名映射为多个渠道，实现自动降级；也可调整全局策略为轮询/权重。</li>
+          <li><b>接入客户端</b>：把任意支持 OpenAI 接口的工具指向本网关：</li>
+        </ol>
+        <pre class="code">接口地址 Base URL：  http://127.0.0.1:20128/v1
+API Key：            （本页「API Keys」中生成的 sk-zj-… 密钥）
+模型名：             渠道中声明的模型，或你在「路由规则」里创建的别名 / auto</pre>
+      </div>
+      <div class="panel">
+        <h3>常见客户端配置示例</h3>
+        <pre class="code">curl 测试：
+  curl http://127.0.0.1:20128/v1/chat/completions ^
+    -H "Authorization: Bearer sk-sr-xxxx" ^
+    -H "Content-Type: application/json" ^
+    -d "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"你好\"}]}"</pre>
+        <table class="tbl">
+          <thead><tr><th>客户端</th><th>配置位置</th><th>要点</th></tr></thead>
+          <tbody>
+            <tr><td>ChatBox / NextChat / LobeChat</td><td>设置 → 自定义 OpenAI 提供商</td><td>Base URL 填到 /v1，粘贴网关 Key</td></tr>
+            <tr><td>Claude Code / Codex CLI</td><td>环境变量 ANTHROPIC_BASE_URL / OPENAI_BASE_URL</td><td>指向网关地址后即可用别名模型</td></tr>
+            <tr><td>Cursor / VS Code 插件</td><td>模型提供商 → OpenAI Compatible</td><td>填写 /v1 地址与网关 Key</td></tr>
+            <tr><td>局域网其他设备</td><td>设置 → 监听地址 0.0.0.0</td><td>用 http://本机IP:20128/v1 访问，建议开启鉴权与面板口令</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="panel">
+        <h3>智能路由说明</h3>
+        <ul class="guide-list">
+          <li><b>降级</b>：候选渠道按策略排序后依次尝试；非流式请求失败自动切下一个候选；流式请求在收到上游首字节前失败也会切换。</li>
+          <li><b>熔断</b>：某渠道连续失败达到阈值后进入冷却期（默认 60 秒），期间路由自动绕开；全部候选都被熔断时会尝试继续请求（避免彻底不可用）。</li>
+          <li><b>auto 模型</b>：model 传 <code>auto</code> 时，按渠道优先级依次尝试所有启用渠道声明的前 3 个模型。</li>
+          <li><b>窗口即服务</b>：主窗口打开时服务自动运行，关闭窗口默认完全退出；勾选「关闭时最小化到托盘」才会驻留后台。</li>
+          <li>响应头 <code>X-Route-Channel</code> 会标明本次实际服务的渠道，方便核对降级链。</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- 渠道编辑弹窗 -->
+<div class="modal-mask hidden" id="modal-channel">
+  <div class="modal">
+    <h2 id="channel-modal-title">添加渠道</h2>
+    <div class="form-grid">
+      <label>预设服务商</label>
+      <select id="ch-preset"></select>
+      <label>渠道名称</label><input id="ch-name" placeholder="如：DeepSeek 主力">
+      <label>接口地址 base_url</label><input id="ch-baseurl" placeholder="https://api.deepseek.com/v1">
+      <label>API Key（池）</label><textarea id="ch-key" rows="2" placeholder="每行一个 Key，多 Key 自动轮换额度叠加；本地 Ollama 可留空。编辑时留空保持原 Key"></textarea>
+      <label>模型列表</label><textarea id="ch-models" rows="3" placeholder="每行一个模型名，如&#10;deepseek-chat&#10;deepseek-reasoner&#10;（可点下方「获取模型」自动拉取）"></textarea>
+      <label>模型工具</label>
+      <div class="picker-bar">
+        <button class="btn small" id="ch-fetch-models">⬇ 获取模型（拉取上游真实列表）</button>
+        <button class="btn small" id="ch-verify-models">✓ 验证已填模型（实测能否调用）</button>
+        <span class="muted" id="ch-models-hint"></span>
+      </div>
+      <div id="ch-model-picker" class="model-picker hidden">
+        <div class="row picker-tools">
+          <input id="picker-filter" placeholder="关键词过滤，如 free / glm / deepseek" style="flex:1">
+          <button class="btn small" id="picker-all-free">选全部免费</button>
+          <button class="btn small" id="picker-all">全选</button>
+          <button class="btn small" id="picker-clear">全不选</button>
+          <button class="btn small primary" id="picker-apply">应用到模型列表</button>
+        </div>
+        <div id="picker-info" class="muted" style="margin:6px 0"></div>
+        <div id="picker-list" class="picker-list"></div>
+      </div>
+      <div id="ch-verify-results" class="verify-results hidden"></div>
+      <label>优先级（小者优先）</label><input id="ch-priority" type="number" value="100">
+      <label>权重（轮询/加权用）</label><input id="ch-weight" type="number" value="1" min="1">
+      <label>单渠道超时（秒）</label><input id="ch-timeout" type="number" placeholder="留空用全局设置">
+      <label>备注</label><input id="ch-note" placeholder="可选">
+    </div>
+    <div class="modal-foot">
+      <button class="btn" id="ch-test-before-save">测试连通</button>
+      <span class="muted" id="ch-test-result"></span>
+      <span class="spacer"></span>
+      <button class="btn" id="ch-cancel">取消</button>
+      <button class="btn primary" id="ch-save">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 路由规则弹窗 -->
+<div class="modal-mask hidden" id="modal-alias">
+  <div class="modal">
+    <h2 id="alias-modal-title">新建路由规则</h2>
+    <div class="form-grid">
+      <label>别名（客户端请求的模型名）</label><input id="al-alias" placeholder="如：gpt-4o / my-best-model">
+      <label>降级链（自上而下尝试）</label>
+    </div>
+    <div id="al-targets"></div>
+    <button class="btn" id="al-add-target">＋ 添加一个目标</button>
+    <div class="modal-foot">
+      <span class="spacer"></span>
+      <button class="btn" id="al-cancel">取消</button>
+      <button class="btn primary" id="al-save">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 首次运行引导向导 -->
+<div class="modal-mask hidden" id="wizard" style="z-index:80">
+  <div class="modal" style="width:720px">
+    <h2 id="wizard-title">🧱 欢迎使用 API砖家</h2>
+    <!-- 步骤指示 -->
+    <div class="wizard-steps">
+      <span class="wstep active" data-step="1">① 选服务商</span>
+      <span class="wstep" data-step="2">② 贴 Key 拉模型</span>
+      <span class="wstep" data-step="3">③ 接入客户端</span>
+    </div>
+
+    <div class="wizard-pane" data-pane="1">
+      <p class="muted" style="margin-bottom:12px">三步完成第一次接入。先选择一个服务商（含免费服务，带 💰 标记的接口带价格标记可自动筛免费模型）：</p>
+      <div id="wizard-providers" class="wizard-providers"></div>
+    </div>
+
+    <div class="wizard-pane hidden" data-pane="2">
+      <div class="form-grid">
+        <label>接口地址</label><input id="wz-baseurl" placeholder="自动带出，可修改">
+        <label>API Key</label><input id="wz-key" type="password" placeholder="在服务商控制台生成并粘贴">
+        <label>渠道名称</label><input id="wz-name" placeholder="如：DeepSeek 主力">
+      </div>
+      <div class="row" style="margin:10px 0">
+        <button class="btn" id="wz-fetch">⬇ 自动获取模型</button>
+        <button class="btn" id="wz-test">✓ 测试连通</button>
+        <span class="muted" id="wz-status"></span>
+      </div>
+      <textarea id="wz-models" rows="4" style="width:100%" placeholder="模型列表（点「自动获取模型」填充，或手动每行一个）"></textarea>
+    </div>
+
+    <div class="wizard-pane hidden" data-pane="3">
+      <p id="wz-done-msg" style="margin-bottom:12px">✅ 渠道已创建！下面是你的专属接入信息，任何支持 OpenAI 接口的工具都能这样填：</p>
+      <div id="wz-access-card"></div>
+      <p class="muted" style="margin-top:10px">以后可以随时在「渠道管理」加更多渠道，在「🆓 免费资源」薅免费模型，在「路由规则」配置自动降级。</p>
+    </div>
+
+    <div class="modal-foot">
+      <button class="btn" id="wizard-skip">跳过向导</button>
+      <span class="spacer"></span>
+      <button class="btn hidden" id="wizard-back">上一步</button>
+      <button class="btn primary" id="wizard-next">下一步</button>
+    </div>
+  </div>
+</div>
+
+<!-- 接入配置弹窗 -->
+<div class="modal-mask hidden" id="modal-access">
+  <div class="modal" style="width:680px">
+    <h2>📋 接入配置（<span id="access-key-name"></span>）</h2>
+    <p class="muted" style="margin-bottom:10px">把下面任意一种格式的配置填进你的 AI 工具即可。Base URL 都填 <code>…/v1</code> 结尾。</p>
+    <div id="access-blocks"></div>
+    <div class="modal-foot">
+      <span class="spacer"></span>
+      <button class="btn" id="access-close">关闭</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<script src="chart.umd.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

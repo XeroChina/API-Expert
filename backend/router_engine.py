@@ -1,0 +1,153 @@
+# -*- coding: utf-8 -*-
+"""智能路由引擎：候选选择（priority / round_robin / weighted）+ 失败降级 + 渠道熔断冷却。"""
+import random
+import threading
+import time
+
+from . import store as store_mod
+
+
+class UpstreamError(Exception):
+    """上游调用失败（超时/连接失败/5xx 等），触发降级到下一候选。"""
+
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class CircuitBreaker:
+    """按渠道维度的简易熔断：连续失败 N 次 → 冷却 M 秒。"""
+
+    def __init__(self):
+        self._state: dict[str, dict] = {}
+        self._lock = threading.RLock()  # RLock：record_failure 持锁期间会再调 _get
+
+    def _get(self, channel_id):
+        with self._lock:
+            return self._state.setdefault(
+                channel_id, {"failures": 0, "open_until": 0.0, "last_error": ""}
+            )
+
+    def is_open(self, channel_id) -> bool:
+        st = store_mod.get_store().settings
+        s = self._get(channel_id)
+        return time.time() < s["open_until"]
+
+    def remaining(self, channel_id) -> float:
+        s = self._get(channel_id)
+        return max(0.0, s["open_until"] - time.time())
+
+    def record_success(self, channel_id):
+        with self._lock:
+            self._state[channel_id] = {"failures": 0, "open_until": 0.0, "last_error": ""}
+
+    def record_failure(self, channel_id, error: str):
+        st = store_mod.get_store().settings
+        with self._lock:
+            s = self._get(channel_id)
+            s["failures"] += 1
+            s["last_error"] = (error or "")[:500]
+            if s["failures"] >= int(st.get("cooldown_failures", 3)):
+                s["open_until"] = time.time() + float(st.get("cooldown_seconds", 60))
+                s["failures"] = 0  # 进入冷却期，重新计数
+
+    def snapshot(self):
+        with self._lock:
+            return {cid: dict(s) for cid, s in self._state.items()}
+
+
+breaker = CircuitBreaker()
+
+
+def _enabled_channels() -> list[dict]:
+    st = store_mod.get_store()
+    return [c for c in st.config["channels"] if c.get("enabled", True)]
+
+
+def _order_by_strategy(candidates: list[tuple[dict, str]], model: str):
+    """candidates: [(channel, target_model)] → 按全局策略排序后的新列表"""
+    strategy = store_mod.get_store().settings.get("default_strategy", "priority")
+    if strategy == "round_robin":
+        # 轮询：按候选数取模旋转
+        n = len(candidates)
+        if n > 1:
+            idx = getattr(_order_by_strategy, "_rr", 0)
+            _order_by_strategy._rr = idx + 1
+            return candidates[idx % n :] + candidates[: idx % n]
+        return candidates
+    if strategy == "weighted":
+        # 加权随机（无放回）
+        pool = list(candidates)
+        out = []
+        while pool:
+            weights = [max(1, int(c[0].get("weight", 1))) for c in pool]
+            i = random.choices(range(len(pool)), weights=weights, k=1)[0]
+            out.append(pool.pop(i))
+        return out
+    # priority：小数字优先，同优先级按 id 稳定排序
+    return sorted(candidates, key=lambda cm: (int(cm[0].get("priority", 100)), cm[0]["id"]))
+
+
+def candidates_for(model: str) -> list[tuple[dict, str]]:
+    """解析出有序候选 [(渠道, 上游模型名)]，已按策略排序并剔除熔断渠道。
+    别名链保持用户定义的顺序（链本身即降级顺序，不被全局策略重排）。"""
+    st = store_mod.get_store()
+    alias_cfg = None
+    for a in st.config["aliases"]:
+        if a.get("enabled", True) and a.get("alias") == model:
+            alias_cfg = a
+            break
+
+    candidates: list[tuple[dict, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(ch, m):
+        if not ch or not m:
+            return
+        pair = (ch["id"], m)
+        if pair in seen:
+            return
+        seen.add(pair)
+        candidates.append((ch, m))
+
+    if alias_cfg:
+        chs = {c["id"]: c for c in _enabled_channels()}
+        for t in alias_cfg.get("targets", []):
+            add(chs.get(t.get("channel_id")), t.get("model"))
+    else:
+        lm = model.lower()
+        for ch in _enabled_channels():
+            for m in ch.get("models", []):
+                if m == model:
+                    add(ch, m)
+            if not any(c[0]["id"] == ch["id"] for c in candidates):
+                # 精确匹配失败时尝试大小写不敏感匹配
+                for m in ch.get("models", []):
+                    if m.lower() == lm:
+                        add(ch, m)
+                        break
+
+    if not candidates and model == "auto":
+        # auto：所有启用渠道按其声明的模型依次作为候选
+        for ch in _enabled_channels():
+            for m in ch.get("models", [])[:3]:
+                add(ch, m)
+
+    # 别名链按用户定义顺序；仅直接命中时应用全局策略
+    ordered = candidates if alias_cfg else _order_by_strategy(candidates, model)
+    # 熔断过滤：全部冷却时保留原序兜底（避免彻底不可用）
+    open_ok = [c for c in ordered if not breaker.is_open(c[0]["id"])]
+    return open_ok or ordered
+
+
+def candidates_overview(model: str):
+    """供调试展示：返回候选与熔断状态。"""
+    return [
+        {
+            "channel": ch["name"],
+            "model": m,
+            "priority": ch.get("priority", 100),
+            "breaker_open": breaker.is_open(ch["id"]),
+        }
+        for ch, m in candidates_for(model)
+    ]

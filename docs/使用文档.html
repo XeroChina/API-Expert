@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>API砖家 ZhuanJia · 操作使用文档</title>
+<style>
+  :root {
+    --bg: #0b0e1f; --panel: rgba(255,255,255,.05); --panel2: rgba(255,255,255,.08);
+    --border: rgba(255,255,255,.09); --text: #eef1ff; --muted: #9099c2;
+    --primary: #6366f1; --cyan: #22d3ee; --ok: #34d399; --warn: #fbbf24; --err: #f87171;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; scroll-padding-top: 20px; }
+  body {
+    font-family: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+    background:
+      radial-gradient(1100px 700px at 85% -10%, rgba(99,102,241,.28), transparent 60%),
+      radial-gradient(900px 650px at -10% 105%, rgba(34,211,238,.20), transparent 55%),
+      linear-gradient(160deg, #0b0e1f 0%, #0e1127 45%, #131735 100%);
+    background-attachment: fixed;
+    color: var(--text); font-size: 14.5px; line-height: 1.75;
+  }
+  .wrap { display: flex; max-width: 1280px; margin: 0 auto; padding: 30px 24px 80px; gap: 28px; }
+  nav.toc {
+    width: 230px; flex-shrink: 0; position: sticky; top: 30px; align-self: flex-start;
+    background: rgba(255,255,255,.045); backdrop-filter: blur(18px);
+    border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 14px;
+    max-height: calc(100vh - 60px); overflow-y: auto;
+  }
+  nav.toc .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+  nav.toc .logo { width: 38px; height: 38px; border-radius: 11px; background: linear-gradient(135deg,#6366f1,#8b5cf6,#22d3ee);
+    display: flex; align-items: center; justify-content: center; font-size: 18px;
+    box-shadow: 0 0 20px rgba(99,102,241,.4); }
+  nav.toc .t { font-weight: 800; font-size: 15px; }
+  nav.toc .v { font-size: 11px; color: var(--muted); }
+  nav.toc a { display: block; color: var(--muted); text-decoration: none; padding: 7px 10px;
+    border-radius: 9px; font-size: 13px; transition: all .15s; }
+  nav.toc a:hover { color: var(--text); background: rgba(255,255,255,.05); }
+  nav.toc a.sub { padding-left: 22px; font-size: 12.5px; }
+  main { flex: 1; min-width: 0; }
+  header.hero {
+    background: rgba(255,255,255,.05); backdrop-filter: blur(18px);
+    border: 1px solid var(--border); border-radius: 18px; padding: 30px 32px; margin-bottom: 26px;
+    box-shadow: 0 8px 32px rgba(0,0,0,.35);
+  }
+  header.hero h1 {
+    font-size: 30px; font-weight: 800; letter-spacing: 1px;
+    background: linear-gradient(92deg, #fff 10%, #a5b4fc 55%, #67e8f9 100%);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+    display: inline-block; margin-bottom: 8px;
+  }
+  header.hero p { color: var(--muted); max-width: 720px; }
+  .badges { margin-top: 14px; display: flex; gap: 8px; flex-wrap: wrap; }
+  .badge { font-size: 12px; padding: 3px 12px; border-radius: 999px;
+    background: var(--panel2); border: 1px solid var(--border); color: var(--text); }
+  .badge.ok { border-color: rgba(52,211,153,.5); color: var(--ok); }
+  .badge.info { border-color: rgba(99,102,241,.5); color: #a5b4fc; }
+  .badge.warn { border-color: rgba(251,191,36,.5); color: var(--warn); }
+
+  section.card {
+    background: rgba(255,255,255,.05); backdrop-filter: blur(18px);
+    border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 24px 26px; margin-bottom: 22px; box-shadow: 0 8px 32px rgba(0,0,0,.3);
+  }
+  section.card h2 {
+    font-size: 20px; font-weight: 800; margin-bottom: 14px; letter-spacing: .5px;
+    background: linear-gradient(92deg, #fff, #a5b4fc 70%);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+    display: inline-block;
+  }
+  section.card h3 { font-size: 15.5px; margin: 18px 0 8px; color: #a5b4fc; }
+  section.card p, section.card li { color: #d9ddf5; }
+  section.card ul, section.card ol { padding-left: 22px; margin: 8px 0; }
+  section.card li { margin: 4px 0; }
+  b.k { color: #9db9ff; }
+  .tag { display: inline-block; background: var(--panel2); border: 1px solid var(--border);
+    padding: 1px 9px; border-radius: 999px; font-size: 12px; margin: 0 3px; }
+  .tag.g { border-color: rgba(52,211,153,.5); color: var(--ok); }
+  .tag.y { border-color: rgba(251,191,36,.5); color: var(--warn); }
+  .tag.p { border-color: rgba(99,102,241,.5); color: #a5b4fc; }
+
+  pre.code {
+    background: rgba(11,14,31,.6); border: 1px solid var(--border); border-radius: 11px;
+    padding: 13px 16px; font-size: 13px; overflow-x: auto; color: #a8bfff;
+    font-family: Consolas, "Cascadia Code", monospace; line-height: 1.7;
+    white-space: pre-wrap; word-break: break-all; margin: 10px 0;
+  }
+  code.inline { background: rgba(11,14,31,.6); border: 1px solid var(--border); border-radius: 6px;
+    padding: 1px 7px; font-size: 12.5px; color: #a8bfff; font-family: Consolas, monospace; }
+  table.tbl { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 13.5px; }
+  table.tbl th { text-align: left; color: var(--muted); font-weight: 600; font-size: 12px;
+    text-transform: uppercase; letter-spacing: .8px; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  table.tbl td { padding: 8px 10px; border-bottom: 1px solid rgba(255,255,255,.05); vertical-align: top; }
+  table.tbl tr:hover td { background: rgba(255,255,255,.03); }
+  .tip, .warnbox {
+    border-radius: 11px; padding: 12px 16px; margin: 12px 0; font-size: 13.5px;
+  }
+  .tip { background: rgba(52,211,153,.08); border: 1px solid rgba(52,211,153,.35); }
+  .tip::before { content: "💡 "; }
+  .warnbox { background: rgba(251,191,36,.08); border: 1px solid rgba(251,191,36,.35); }
+  .warnbox::before { content: "⚠️ "; }
+  details.faq { border: 1px solid var(--border); border-radius: 11px; padding: 12px 16px; margin: 10px 0;
+    background: rgba(255,255,255,.03); }
+  details.faq summary { cursor: pointer; font-weight: 600; color: #a5b4fc; }
+  details.faq[open] summary { margin-bottom: 8px; }
+  figure.shot { margin: 14px 0; }
+  figure.shot img { width: 100%; border-radius: 11px; border: 1px solid var(--border); display: block; }
+  figure.shot figcaption { color: var(--muted); font-size: 12px; margin-top: 6px; text-align: center; }
+  .steps { counter-reset: st; }
+  .steps li { list-style: none; position: relative; padding-left: 40px; margin: 12px 0; }
+  .steps li::before {
+    counter-increment: st; content: counter(st);
+    position: absolute; left: 0; top: 2px; width: 26px; height: 26px;
+    background: linear-gradient(135deg, #6366f1, #8b5cf6); color: #fff;
+    border-radius: 8px; display: flex; align-items: center; justify-content: center;
+    font-weight: 700; font-size: 13px; box-shadow: 0 0 12px rgba(99,102,241,.4);
+  }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 1100px) { .cols { grid-template-columns: 1fr; } .wrap { flex-direction: column; } nav.toc { width: 100%; position: static; max-height: none; } }
+  footer { text-align: center; color: var(--muted); font-size: 12.5px; margin-top: 30px; }
+  @media print {
+    body { background: #fff; color: #111; }
+    nav.toc { display: none; }
+    section.card, header.hero { background: #fff; border-color: #ddd; box-shadow: none; break-inside: avoid; }
+    section.card h2, header.hero h1, b.k, .tag, details.faq summary, h3 { color: #111 !important; -webkit-text-fill-color: #111; }
+    pre.code, code.inline { background: #f4f4f8; color: #222; }
+    .tip, .warnbox { background: #f7fdf9; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav class="toc">
+    <div class="brand">
+      <div class="logo">🧱</div>
+      <div><div class="t">API砖家</div><div class="v">ZhuanJia v1.1.0</div></div>
+    </div>
+    <a href="#intro">① 产品简介</a>
+    <a href="#install">② 安装与启动</a>
+    <a href="#quickstart">③ 三步上手（向导）</a>
+    <a href="#channels">④ 渠道管理</a>
+    <a href="#keypool">⑤ Key 池与余额</a>
+    <a href="#routes">⑥ 路由规则与降级</a>
+    <a href="#free">⑦ 免费资源与在线检索</a>
+    <a href="#keys">⑧ API Keys 与客户端接入</a>
+    <a href="#logs">⑨ 日志与统计</a>
+    <a href="#backup">⑩ 备份与恢复</a>
+    <a href="#settings">⑪ 设置详解</a>
+    <a href="#modes">⑫ 运行形态</a>
+    <a href="#faq">⑬ 常见问题 FAQ</a>
+    <a href="#data">⑭ 数据位置与卸载</a>
+  </nav>
+
+  <main>
+    <header class="hero">
+      <h1>🧱 API砖家 ZhuanJia · 操作使用文档</h1>
+      <p>本地 AI API 聚合智能路由器 —— 把 OpenAI / DeepSeek / Kimi / 智谱 / 通义 / Ollama / 中转站与 19 个免费资源聚合到
+        一个 OpenAI 兼容端点，自动降级、熔断、额度叠加，配中文管理面板。一块板砖，拍平所有接口。</p>
+      <div class="badges">
+        <span class="badge ok">离线可用</span>
+        <span class="badge info">Windows 10/11 x64</span>
+        <span class="badge info">无需 Docker</span>
+        <span class="badge warn">默认仅本机监听</span>
+        <span class="badge">v1.1.0</span>
+      </div>
+    </header>
+
+    <!-- ① 简介 -->
+    <section class="card" id="intro">
+      <h2>① 产品简介</h2>
+      <p>API砖家运行在你的电脑上，充当<b class="k">所有 AI 工具的唯一入口</b>：你的写作工具、编程助手、聊天客户端
+        都指向它，由它把请求转发给你配置的各种上游服务商，并提供：</p>
+      <ul>
+        <li><b class="k">统一端点</b>：<code class="inline">http://127.0.0.1:20128/v1</code>，OpenAI 兼容格式，任何支持自定义 OpenAI 接口的工具都能接入</li>
+        <li><b class="k">智能路由</b>：优先级 / 轮询 / 权重三种策略；请求失败自动降级到下一候选；连续失败自动熔断冷却</li>
+        <li><b class="k">别名降级链</b>：一个模型名背后挂多条渠道链（如 <code class="inline">gpt-4o → OpenAI → DeepSeek</code>），顺序由你定义</li>
+        <li><b class="k">Key 池</b>：一个渠道填多把 Key 自动轮换，401/429 自动换下一把，多账号额度叠加</li>
+        <li><b class="k">免费资源</b>：内置 19 个免费额度服务目录 + 手动在线检索更新，测速通过后一键变成渠道</li>
+        <li><b class="k">本地隐私</b>：上游 Key 用 Windows DPAPI 加密存储，请求数据不出本机</li>
+      </ul>
+      <div class="tip">适用人群：不想折腾 Docker 的个人用户；想给多款 AI 工具统一供 Key 的人；想叠加多个免费额度的"羊毛党"。</div>
+    </section>
+
+    <!-- ② 安装 -->
+    <section class="card" id="install">
+      <h2>② 安装与启动</h2>
+      <h3>方式一：安装程序（推荐）</h3>
+      <ol class="steps">
+        <li>双击 <code class="inline">ZhuanJia-Setup-1.1.0.exe</code>，一路下一步（可选桌面快捷方式）</li>
+        <li>安装到 <code class="inline">C:\Program Files\ZhuanJia\</code>，开始菜单生成「API砖家」「打开管理面板」等入口</li>
+        <li>双击桌面图标启动</li>
+      </ol>
+      <h3>方式二：便携版（免安装）</h3>
+      <p>双击 <code class="inline">ZhuanJia-Portable.exe</code> 即用。配置保存在 exe 同目录 <code class="inline">data\</code> 文件夹，
+        <b class="k">整个文件夹拷到 U 盘/其他电脑照常运行</b>，不写注册表。</p>
+      <h3>启动后的样子</h3>
+      <p>会弹出<b class="k">深色主窗口</b>：显示服务状态（自动启动）、今日用量微缩仪表、四个按钮（打开管理面板 / 停止服务 / 退出程序）
+        和两个勾选项（关窗驻留托盘、开机自启）。</p>
+      <div class="tip">主窗口关闭 = 服务完全停止（默认行为）。想让服务常驻后台，勾选「关闭窗口时最小化到托盘」即可；
+        之后托盘右键可恢复窗口或彻底退出。</div>
+      <p>高级用法：命令行 <code class="inline">ZhuanJia.exe --headless</code> 无窗口纯后台运行（适合服务器/计划任务）；
+        <code class="inline">--port 3000</code> 临时换端口。</p>
+    </section>
+
+    <!-- ③ 三步上手 -->
+    <section class="card" id="quickstart">
+      <h2>③ 三步上手（首次运行向导）</h2>
+      <p>首次打开管理面板会<b class="k">自动弹出三步向导</b>，跟着走就行：</p>
+      <ol class="steps">
+        <li><b class="k">选服务商</b>：网格里选一个（OpenAI / DeepSeek / Kimi / 智谱 / 通义 / Gemini / Ollama / OpenRouter 等，
+          也含免费资源条目）。接口地址会自动带出</li>
+        <li><b class="k">贴 Key 拉模型</b>：粘贴在服务商控制台生成的 API Key → 点「⬇ 自动获取模型」
+          （自动填入该服务商的真实模型 ID）→ 点「✓ 测试连通」确认绿灯</li>
+        <li><b class="k">接入客户端</b>：向导自动生成「接入配置卡」—— Base URL / API Key / 模型名，
+          附 curl、环境变量、JSON 四种格式，每块一键复制，填进你的 AI 工具即可</li>
+      </ol>
+      <figure class="shot"><img src="ux/04-接入配置卡.png" alt="接入配置卡"><figcaption>向导第 3 步自动生成的接入配置卡</figcaption></figure>
+      <div class="warnbox">向导只出现一次（可点「跳过向导」）。想再走一遍：把设置里的渠道全删后重装，或手动在「渠道管理」添加。</div>
+      <h3>不用向导的话，标准接入信息长这样</h3>
+      <pre class="code">Base URL : http://127.0.0.1:20128/v1
+API Key  : sk-zj-xxxxxxxxxxxxxxxx（面板「API Keys」页生成）
+模型名   : 渠道声明的模型 / 路由规则别名 / auto（按优先级轮询全部渠道）</pre>
+    </section>
+
+    <!-- ④ 渠道管理 -->
+    <section class="card" id="channels">
+      <h2>④ 渠道管理</h2>
+      <p>渠道 = 一个上游服务商的接入配置。面板「渠道管理」→「＋ 添加渠道」：</p>
+      <table class="tbl">
+        <tr><th>字段</th><th>说明</th></tr>
+        <tr><td>预设服务商</td><td>选预设后自动填接口地址和常见模型；选「自定义/中转站」则手填</td></tr>
+        <tr><td>接口地址 base_url</td><td>一般以 <code class="inline">/v1</code> 结尾，<b class="k">不要</b>多写 <code class="inline">/chat/completions</code></td></tr>
+        <tr><td>API Key（池）</td><td>每行一个 Key，可填多把自动轮换；本地 Ollama 留空；<b class="k">编辑时留空 = 保持原 Key</b></td></tr>
+        <tr><td>模型列表</td><td>每行一个模型 ID；可点「⬇ 获取模型」自动拉取真实列表</td></tr>
+        <tr><td>优先级</td><td>数字小的先被使用；同模型多渠道时按此顺序降级</td></tr>
+        <tr><td>权重</td><td>轮询/加权策略下按比例分发</td></tr>
+        <tr><td>单渠道超时</td><td>留空用全局设置；慢速服务商可调大</td></tr>
+      </table>
+      <h3>每行渠道的五个操作按钮</h3>
+      <ul>
+        <li><span class="tag p">测试</span> 发真实请求验证连通，显示延迟与应答模型；连续失败会显示「熔断中」</li>
+        <li><span class="tag p">余额</span> 查询上游余额（已适配 OpenRouter / DeepSeek / 硅基流动，其他提示暂不支持）</li>
+        <li><span class="tag p">拉模型</span> 拉取上游真实模型列表 → 弹出选择器：关键词过滤、
+          「选全部免费」（接口带价格标记时自动识别）、应用到模型列表</li>
+        <li><span class="tag p">编辑</span> 修改配置；Key 不回显，留空保持不变</li>
+        <li><span class="tag p">删除</span> 删除渠道及其引用的路由规则（二次确认）</li>
+      </ul>
+      <h3>✓ 验证已填模型（强烈推荐）</h3>
+      <p>编辑渠道时点「验证已填模型」：对列表里的模型逐个发 1-token 最小对话（并发 5、上限 30 个），
+        标出 <b class="k">✅ 可用 · 延迟</b> 或 ❌ 错误原因，点「仅保留可用项」一键剔除失效模型。
+        免费模型经常悄悄下线，<b class="k">能调通的才是真免费</b>。</p>
+      <figure class="shot"><img src="ux/09-验证已填模型.png" alt="验证已填模型"><figcaption>实测结果示例：✅ 可用 / ❌ 404 带中文排查提示</figcaption></figure>
+    </section>
+
+    <!-- ⑤ Key 池 -->
+    <section class="card" id="keypool">
+      <h2>⑤ Key 池与余额</h2>
+      <p>同一服务商注册了多个账号？在渠道的 Key 框里<b class="k">每行贴一把</b>：</p>
+      <ul>
+        <li>请求时从<b class="k">上次成功的 Key</b> 开始轮换，额度均摊</li>
+        <li>遇到 <b class="k">401 / 403 / 429</b>（Key 失效/限流）自动换下一把再试，全失败才降级到下一渠道</li>
+        <li>渠道列表会显示 <span class="tag p">N 把 Key</span> 徽标；Key 在磁盘上以 DPAPI 加密存储</li>
+      </ul>
+      <p>「余额」按钮实时查询上游余额（OpenRouter 显示已用/剩余美元与是否免费层；
+        DeepSeek 显示人民币余额；硅基流动显示余额/总额）。其他服务商暂不支持查询。</p>
+    </section>
+
+    <!-- ⑥ 路由规则 -->
+    <section class="card" id="routes">
+      <h2>⑥ 路由规则与降级</h2>
+      <h3>别名降级链</h3>
+      <p>「路由规则」页新建规则：别名 = 客户端请求时填的模型名，链条 = 依次尝试的渠道/模型。
+        <b class="k">链条顺序就是降级顺序</b>（按你排的顺序执行，不会被其他设置打乱）：</p>
+      <pre class="code">别名: gpt-4o
+链:   OpenAI/gpt-4o  →  DeepSeek/deepseek-chat  →  智谱/glm-4-flash
+      （第 1 个失败自动换第 2 个，再失败换第 3 个）</pre>
+      <h3>全局策略（对未配别名、多渠道声明同一模型时生效）</h3>
+      <ul>
+        <li><b class="k">优先级顺序</b>：按渠道优先级数字从小到大依次尝试（默认）</li>
+        <li><b class="k">轮询均衡</b>：每次请求换一个渠道，均摊用量</li>
+        <li><b class="k">权重随机</b>：按渠道权重比例随机分发</li>
+      </ul>
+      <h3>熔断保护</h3>
+      <p>某渠道连续失败达到阈值（默认 3 次）进入冷却期（默认 60 秒），路由自动绕开；
+        冷却结束自动恢复试探。全部候选都被熔断时仍会尝试请求，避免彻底不可用。
+        参数在「设置 → 路由与容错」可调。</p>
+      <h3>auto 模型</h3>
+      <p>model 填 <code class="inline">auto</code>：按渠道优先级依次尝试所有启用渠道声明的前 3 个模型——最省心的兜底用法。</p>
+    </section>
+
+    <!-- ⑦ 免费资源 -->
+    <section class="card" id="free">
+      <h2>⑦ 免费资源与在线检索</h2>
+      <p>「🆓 免费资源」页内置 <b class="k">19 个已知免费额度服务</b>，分三类：</p>
+      <table class="tbl">
+        <tr><th>类别</th><th>服务举例</th><th>特点</th></tr>
+        <tr><td><span class="tag p">免费层</span></td><td>智谱 GLM-4-Flash、硅基流动、魔搭、书生·端砚、Gemini、Groq、OpenRouter :free、GitHub Models、NVIDIA NIM、Cerebras、Cloudflare</td><td>稳定，需自注册 Key</td></tr>
+        <tr><td><span class="tag y">限时免费</span></td><td>小红书 Dots、Agnes AI、面壁 MiniCPM、小米 MiMo、腾讯 EdgeOne</td><td>限免活动随时可能结束</td></tr>
+        <tr><td><span class="tag g">免 Key 公益</span></td><td>哔哩哔哩 Index-Translate、Pollinations</td><td>零门槛直调，⚠️ 稳定性无保障</td></tr>
+      </table>
+      <h3>使用流程</h3>
+      <ol class="steps">
+        <li>每条卡片点「测试」：需要 Key 的服务没填 Key 时只测「地址可达性」（显示 HTTP 状态）；填了 Key 则真实对话测试</li>
+        <li>测通后点「添加为渠道」→ 弹窗自动填好地址与模型 → 补上 Key 保存</li>
+        <li>点「⚡ 全部测速」逐条体检一轮</li>
+      </ol>
+      <h3>🌐 在线检索最新资源（手动触发，平时不联网）</h3>
+      <p>点「在线检索最新资源」→ 程序抓取源页面（默认 aihot.news 的免费额度聚合页，可在设置里增删源）→
+        解析出服务清单 → 自动标注「新增 / 已有」→ 勾选导入为自定义条目 → 编辑补上接口地址即可用。
+        也支持导入标准 JSON 目录文件（<code class="inline">{"services":[…]}</code>），方便接收别人分享的清单。</p>
+      <figure class="shot"><img src="ux/10-在线检索预览.png" alt="在线检索预览"><figcaption>在线检索预览：分类徽章 + 去重标注 + 勾选导入</figcaption></figure>
+      <div class="warnbox">免 Key 公益接口与限时免费服务的额度随时可能变化或失效；请求内容可能被第三方记录，敏感数据勿用。以各官网为准。</div>
+    </section>
+
+    <!-- ⑧ Keys 与接入 -->
+    <section class="card" id="keys">
+      <h2>⑧ API Keys 与客户端接入</h2>
+      <p>「API Keys」页生成<b class="k">网关自己的密钥</b>（sk-zj- 开头）给下游工具使用 —— 注意区分：
+        <b class="k">渠道里填的是上游服务商的 Key，这里生成的是发给客户端的 Key</b>。
+        每个密钥可命名（如"Claude Code 专用"）、启停、删除。</p>
+      <p>点「接入配置」按钮，弹窗给出四种现成格式，逐块复制：</p>
+      <ol class="steps">
+        <li><b class="k">通用信息</b>：Base URL / API Key / 模型名 —— ChatBox、NextChat、LobeChat 等图形客户端的填法</li>
+        <li><b class="k">环境变量</b>：Claude Code / Codex CLI 等命令行工具用</li>
+        <li><b class="k">curl 命令</b>：终端里直接验证</li>
+        <li><b class="k">JSON</b>：给支持导入配置的工具</li>
+      </ol>
+      <pre class="code">curl http://127.0.0.1:20128/v1/chat/completions ^
+  -H "Authorization: Bearer sk-zj-xxxx" ^
+  -H "Content-Type: application/json" ^
+  -d "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"你好\"}]}"</pre>
+      <table class="tbl">
+        <tr><th>客户端</th><th>配置位置</th><th>要点</th></tr>
+        <tr><td>ChatBox / NextChat / LobeChat</td><td>设置 → 自定义 OpenAI 提供商</td><td>Base URL 填到 /v1</td></tr>
+        <tr><td>Claude Code / Codex CLI</td><td>OPENAI_BASE_URL / OPENAI_API_KEY 环境变量</td><td>或用 CCR 等路由工具</td></tr>
+        <tr><td>Cursor / VS Code 插件</td><td>模型提供商 → OpenAI Compatible</td><td>填 /v1 地址与网关 Key</td></tr>
+        <tr><td>局域网其他设备</td><td>设置 → 监听地址改 0.0.0.0</td><td>用 http://本机IP:20128/v1，务必开鉴权+面板口令</td></tr>
+      </table>
+      <figure class="shot"><img src="ux/11-接入配置弹窗.png" alt="接入配置弹窗"><figcaption>每个密钥的「接入配置」弹窗</figcaption></figure>
+    </section>
+
+    <!-- ⑨ 日志 -->
+    <section class="card" id="logs">
+      <h2>⑨ 日志与统计</h2>
+      <ul>
+        <li><b class="k">仪表盘</b>：24h 请求总数 / 成功率 / Token 用量 / 平均延迟 / 渠道分布图 / 请求趋势图</li>
+        <li><b class="k">请求日志</b>：每次请求的渠道、状态码、延迟、流式标记、Token 数；支持按状态/渠道/模型筛选和搜索</li>
+        <li><b class="k">详情展开</b>：点「详情」显示 ① 请求摘要（消息数+最后一条内容）② <b class="k">路由轨迹</b>
+          —— 例如「候选1 DeepSeek 失败(401)；候选2 渠道B 成功（降级）」，一眼看清为什么走了这个渠道</li>
+        <li>响应头 <code class="inline">X-Route-Channel</code> 也会标明实际服务的渠道</li>
+      </ul>
+      <figure class="shot"><img src="ux/12-日志路由详情.png" alt="日志路由详情"><figcaption>日志详情：降级轨迹完整可见</figcaption></figure>
+    </section>
+
+    <!-- ⑩ 备份 -->
+    <section class="card" id="backup">
+      <h2>⑩ 备份与恢复</h2>
+      <p>「设置 → 备份与恢复」：</p>
+      <ul>
+        <li><b class="k">导出</b>：一键下载 JSON（含渠道、路由规则、网关密钥、免费条目、设置）。
+          <b class="k">文件含明文 Key，请妥善保管</b></li>
+        <li><b class="k">导入</b>：选择备份文件确认后覆盖恢复，页面自动刷新</li>
+        <li>换机迁移：旧机导出 → 新机安装后导入即可，无需重新配置</li>
+      </ul>
+    </section>
+
+    <!-- ⑪ 设置 -->
+    <section class="card" id="settings">
+      <h2>⑪ 设置详解</h2>
+      <table class="tbl">
+        <tr><th>设置项</th><th>默认</th><th>说明</th></tr>
+        <tr><td>监听端口</td><td>20128</td><td>修改后需重启程序生效</td></tr>
+        <tr><td>监听地址</td><td>127.0.0.1</td><td>仅本机；改 0.0.0.0 允许局域网（务必同时开鉴权）</td></tr>
+        <tr><td>开机自启</td><td>关</td><td>写入当前用户注册表 Run 键</td></tr>
+        <tr><td>关闭窗口行为</td><td>完全退出</td><td>勾选后关窗驻留托盘，服务继续运行</td></tr>
+        <tr><td>要求 API Key</td><td>开</td><td>关闭后任何客户端都能直连（仅建议本机调试时关闭）</td></tr>
+        <tr><td>面板管理口令</td><td>无</td><td>设置后打开面板需登录；连续输错 5 次锁定 60 秒</td></tr>
+        <tr><td>上游/连接超时</td><td>120 / 10 秒</td><td>慢速服务商可调大单渠道超时覆盖</td></tr>
+        <tr><td>熔断阈值 / 冷却</td><td>3 次 / 60 秒</td><td>连续失败几次进入冷却、冷却多久</td></tr>
+        <tr><td>免费检索源</td><td>aihot.news</td><td>每行一个 URL，最多 10 个；支持网页或 JSON 目录</td></tr>
+      </table>
+      <div class="warnbox">面板口令默认未设置（本机使用免登录）。监听地址改 0.0.0.0 时，请务必设置面板口令并保持 API Key 鉴权开启。</div>
+    </section>
+
+    <!-- ⑫ 运行形态 -->
+    <section class="card" id="modes">
+      <h2>⑫ 运行形态</h2>
+      <div class="cols">
+        <div>
+          <h3>主窗口模式（默认）</h3>
+          <p>双击启动 → 主窗口弹出、服务自动运行；<b class="k">关窗即完全退出</b>。适合"用完即走"。</p>
+        </div>
+        <div>
+          <h3>托盘驻留模式</h3>
+          <p>主窗口勾选「关闭时最小化到托盘」→ 关窗后服务继续跑，托盘右键：显示主窗口 / 打开面板 / 退出。适合"一直挂着用"。</p>
+        </div>
+      </div>
+      <h3>后台服务模式</h3>
+      <pre class="code">ZhuanJia.exe --headless           # 无窗口纯后台
+ZhuanJia.exe --port 3000 --headless   # 指定端口</pre>
+    </section>
+
+    <!-- ⑬ FAQ -->
+    <section class="card" id="faq">
+      <h2>⑬ 常见问题 FAQ</h2>
+      <details class="faq" open><summary>HTTP 401 Invalid token / 鉴权失败？</summary>
+        <p>上游认为你的 Key 无效。按序检查：① Key 是否复制完整（首尾空格/缺字）② Key 是否属于这家服务商（不能串用）
+          ③ Key 是否过期/欠费/未实名 ④ 中转站是否要求绑定。编辑渠道重新完整粘贴 Key 再测试。</p>
+      </details>
+      <details class="faq"><summary>HTTP 404 model not found / 路径不存在？</summary>
+        <p>① base_url 多写或少写了 /v1 ② 模型名不存在（点「获取模型」拉真实列表，再「验证已填模型」）
+          ③ 个别中转站路径特殊，按其文档填。404 有时是上游瞬时故障，重试一次。</p>
+      </details>
+      <details class="faq"><summary>HTTP 429 / 频繁限流？</summary>
+        <p>免费额度用尽或触发限流。方案：给渠道配 Key 池（多账号轮换）、建降级链（一个限了换下一个）、
+          或点「余额」看额度余量。</p>
+      </details>
+      <details class="faq"><summary>启动提示端口被占用？</summary>
+        <p>默认端口 20128 被其他程序占用：任务管理器结束旧实例，或在设置里改端口重启。
+          也可能是你自己已经开了一个实例（面板还能打开就说明旧的还活着）。</p>
+      </details>
+      <details class="faq"><summary>OpenAI / Gemini / Groq 连不上？</summary>
+        <p>境外服务商国内网络直连不通，需自备代理；DeepSeek / Kimi / 智谱 / 通义 / 硅基流动 / 魔搭 / 书生端砚均可国内直连。</p>
+      </details>
+      <details class="faq"><summary>Ollama 渠道测试失败？</summary>
+        <p>确认 <code class="inline">ollama serve</code> 正在运行、模型名与 <code class="inline">ollama list</code> 一致
+          （如 <code class="inline">qwen2.5:7b</code> 带冒号后缀）。</p>
+      </details>
+      <details class="faq"><summary>免费模型为什么有时调不通？</summary>
+        <p>免费模型经常限流/下线。用渠道编辑里的「验证已填模型」实测一轮，「仅保留可用项」。</p>
+      </details>
+      <details class="faq"><summary>局域网设备无法访问？</summary>
+        <p>默认只监听本机。设置 → 监听地址改 0.0.0.0 保存并重启，防火墙放行 20128 端口。</p>
+      </details>
+      <details class="faq"><summary>渠道 Key 存储安全吗？</summary>
+        <p>渠道 Key 通过 Windows DPAPI 按<b class="k">登录用户</b>加密存储，其他用户/其他机器无法解密；
+          面板不回显 Key（编辑留空保持原值）。备份导出为明文 JSON，请妥善保管。</p>
+      </details>
+      <details class="faq"><summary>杀毒软件报毒？</summary>
+        <p>PyInstaller 打包的程序偶发误报。可添加信任，或用安装版（数字签名与证书是根治办法，个人免费工具暂未购买）。</p>
+      </details>
+    </section>
+
+    <!-- ⑭ 数据 -->
+    <section class="card" id="data">
+      <h2>⑭ 数据位置与卸载</h2>
+      <table class="tbl">
+        <tr><th>内容</th><th>安装版</th><th>便携版</th></tr>
+        <tr><td>配置文件</td><td>%APPDATA%\ZhuanJia\config.json</td><td>exe 旁 data\config.json</td></tr>
+        <tr><td>请求日志</td><td>%APPDATA%\ZhuanJia\logs.db</td><td>data\logs.db</td></tr>
+        <tr><td>运行日志</td><td>%APPDATA%\ZhuanJia\logs\</td><td>data\logs\</td></tr>
+      </table>
+      <ul>
+        <li>卸载程序<b class="k">不会删除</b> %APPDATA%\ZhuanJia\（渠道配置和日志保留）；彻底清除请手动删该目录</li>
+        <li>便携版直接删整个文件夹即可</li>
+        <li>旧版「智汇路由 SmartRoute」的配置会在新版首次启动时自动迁移</li>
+      </ul>
+    </section>
+
+    <footer>
+      API砖家 ZhuanJia v1.1.0 · 公众号「板砖拍鬼子」出品 · 一块板砖，拍平所有接口 🧱<br>
+      本文档与程序内置「使用指南」页内容一致；程序更新后请以软件内说明为准。
+    </footer>
+  </main>
+</div>
+</body>
+</html>
