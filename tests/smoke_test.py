@@ -342,8 +342,12 @@ def main():
               json.dumps(rows[0] if rows else {}, ensure_ascii=False)[:200])
         check("日志含请求摘要(req_summary)", success_rows and success_rows[0].get("req_summary"))
         s, _, raw = http("POST", GW + "/admin/api/restore", {"config": bak}, admin)
+        check("脱敏备份恢复被拒绝(400)", s == 400, f"got {s}")
+        s, _, raw = http("GET", GW + "/admin/api/backup?sanitize=false", None, admin)
+        bak_full = jbody(raw)
+        s, _, raw = http("POST", GW + "/admin/api/restore", {"config": bak_full}, admin)
         rr = jbody(raw)
-        check("恢复导入成功", s == 200 and rr.get("channels") == len(bak["channels"]),
+        check("恢复导入成功（含密钥完整备份）", s == 200 and rr.get("channels") == len(bak_full["channels"]),
               json.dumps(rr, ensure_ascii=False)[:150])
         s, _, raw = http("GET", GW + "/admin/api/settings", None, admin)
         check("onboarded 设置存在", s == 200 and "onboarded" in jbody(raw))
