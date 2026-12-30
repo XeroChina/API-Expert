@@ -1683,12 +1683,19 @@ $("#btn-src-reset")?.addEventListener("click", () => {
 
 /* ---------------- 设置 ---------------- */
 
+// 勾选「启动时不显示主窗口」时顺手勾上「关闭窗口时最小化到托盘」，
+// 避免从托盘恢复主窗口后点关闭反而直接退出服务
+$("#set-start-min")?.addEventListener("change", () => {
+  if ($("#set-start-min").checked) $("#set-tray").checked = true;
+});
+
 async function loadSettings() {
   const s = await api("/settings");
   $("#set-port").value = s.port;
   $("#set-host").value = s.host;
   $("#set-autostart").checked = !!s.autostart;
   $("#set-tray").checked = !!s.tray_on_close;
+  $("#set-start-min").checked = !!s.start_minimized;
   $("#set-auth").checked = !!s.auth_required;
   $("#set-timeout").value = s.timeout_seconds;
   $("#set-ctimeout").value = s.connect_timeout;
@@ -1761,6 +1768,7 @@ $("#btn-save-settings").addEventListener("click", async () => {
     auth_required: $("#set-auth").checked,
     autostart: $("#set-autostart").checked,
     tray_on_close: $("#set-tray").checked,
+    start_minimized: $("#set-start-min").checked,
     free_sources_v2: FREE_SOURCES,
     free_auto_check: $("#set-free-auto").checked,
     timeout_seconds: +$("#set-timeout").value,

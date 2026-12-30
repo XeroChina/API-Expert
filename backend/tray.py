@@ -61,22 +61,40 @@ def _icon_image():
 
 
 class TrayApp:
-    """驻留托盘时的图标。菜单：显示主窗口 / 最小化到托盘 / 打开管理面板 / 退出。"""
+    """驻留托盘时的图标。菜单：显示主窗口 / 最小化到托盘 / 打开管理面板 / 退出。
 
-    def __init__(self, port: int, on_show=None, on_quit=None, on_hide=None):
+    线程模型（v1.2.1 修复）：
+    - start() 只做一次轻量的 pystray 可导入检查并拉起托盘线程，立刻返回、绝不阻塞调用方；
+      旧版在调用线程里 `_ready.wait(timeout=3)` 等待一个从未被 set 的事件，导致点「关闭到托盘」
+      时 Tk 主线程必卡 3 秒。
+    - 图标创建与消息循环都在托盘线程内；图标真正显示后由 pystray 的 setup 回调置位 _ready。
+    - notify() 在图标就绪前先暂存，就绪后补发（避免 NIM_MODIFY 打到还没 NIM_ADD 的图标上静默丢失）。
+    - on_show / on_hide / on_quit / on_fail 回调都发生在托盘线程，调用方需自行切回 UI 线程。
+    """
+
+    def __init__(self, port: int, on_show=None, on_quit=None, on_hide=None, on_fail=None):
         self.port = port
         self.on_show = on_show
         self.on_quit = on_quit
         self.on_hide = on_hide
+        self.on_fail = on_fail
         self.icon = None
         self._ready = threading.Event()
+        self._lock = threading.Lock()
+        self._pending = []  # [(title, message)] 图标就绪前暂存的通知
 
-    def start(self):
+    def start(self) -> bool:
+        """拉起托盘线程并立即返回；pystray 不可用时返回 False（由调用方回退为显示主窗口）。"""
         try:
-            import pystray
+            import pystray  # noqa: F401 - 仅探测可导入性，真正的图标创建在托盘线程里
         except Exception:
             return False
+        threading.Thread(target=self._run, name="zhuanjia-tray", daemon=True).start()
+        return True
+
+    def _run(self):
         try:
+            import pystray
             self.icon = pystray.Icon(
                 "ZhuanJia",
                 icon=_icon_image(),
@@ -88,11 +106,26 @@ class TrayApp:
                     pystray.MenuItem("退出（停止服务）", self._quit),
                 ),
             )
-            threading.Thread(target=self.icon.run, daemon=True).start()
-            self._ready.wait(timeout=3)
-            return True
+            # run(setup=...) 在消息循环启动后回调（自定义 setup 需自己把 visible 置 True）
+            self.icon.run(setup=self._on_ready)
         except Exception:
-            return False
+            if self.on_fail:
+                try:
+                    self.on_fail()
+                except Exception:
+                    pass
+
+    def _on_ready(self, icon):
+        """pystray setup 回调（setup 线程）：显示图标、置位就绪并补发暂存通知。"""
+        try:
+            icon.visible = True
+        except Exception:
+            pass
+        self._ready.set()
+        with self._lock:
+            pending, self._pending = self._pending, []
+        for title, message in pending:
+            self._notify_now(title, message)
 
     def _show(self, *a):
         if self.on_show:
@@ -112,6 +145,16 @@ class TrayApp:
             os._exit(0)
 
     def notify(self, title: str, message: str):
+        if self._ready.is_set():
+            self._notify_now(title, message)
+            return
+        with self._lock:
+            if not self._ready.is_set():
+                self._pending.append((title, message))
+                return
+        self._notify_now(title, message)
+
+    def _notify_now(self, title: str, message: str):
         try:
             if self.icon and self.icon.HAS_NOTIFICATION:
                 self.icon.notify(message, title)

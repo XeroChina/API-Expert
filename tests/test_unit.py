@@ -1683,5 +1683,89 @@ class WindowGeometryTests(unittest.TestCase):
         self.assertEqual(s["window_geometry"], "")
 
 
+class TestStartMinimizedAndTray(unittest.TestCase):
+    """v1.2.1：start_minimized 设置项 + 托盘非阻塞启动/通知暂存。"""
+
+    def test_start_minimized_default_silent_and_validated(self):
+        from backend import store as store_mod
+        self.assertIs(store_mod.DEFAULT_SETTINGS["start_minimized"], False)
+        # 旧配置缺该键：静默补默认 False，不产生告警
+        s = {"port": 20128, "host": "127.0.0.1", "default_strategy": "priority",
+             "timeout_seconds": 120, "connect_timeout": 10, "cooldown_failures": 3,
+             "cooldown_seconds": 60, "auth_required": True, "admin_password": "",
+             "free_sources": [], "autostart": False, "tray_on_close": False, "onboarded": True}
+        warns = store_mod.sanitize_settings(s)
+        self.assertEqual(warns, [])
+        self.assertIs(s["start_minimized"], False)
+        # 非法类型 → 告警并回落 False
+        s["start_minimized"] = "yes"
+        warns = store_mod.sanitize_settings(s)
+        self.assertIs(s["start_minimized"], False)
+        self.assertTrue(any("start_minimized" in w for w in warns))
+        # 合法 True 保留且不告警
+        s["start_minimized"] = True
+        self.assertEqual(store_mod.sanitize_settings(s), [])
+        self.assertIs(s["start_minimized"], True)
+
+    def test_settings_put_start_minimized(self):
+        cfg = make_cfg(settings_over={"admin_password": ""})
+        patches = inject(cfg)
+        from backend import store as store_mod
+        fake = store_mod.get_store()
+        fake.update_settings = lambda patch: cfg["settings"].update(patch) or []
+        from fastapi.testclient import TestClient
+        from backend import server
+        client = TestClient(server.app)
+        try:
+            r = client.put("/admin/api/settings", json={"start_minimized": True})
+            self.assertEqual(r.status_code, 200)
+            self.assertIs(cfg["settings"]["start_minimized"], True)
+            self.assertIs(client.get("/admin/api/settings").json()["start_minimized"], True)
+            r2 = client.put("/admin/api/settings", json={"start_minimized": False})
+            self.assertEqual(r2.status_code, 200)
+            self.assertIs(cfg["settings"]["start_minimized"], False)
+        finally:
+            client.close()
+            release(patches)
+
+    def test_tray_start_fails_fast_without_pystray(self):
+        import sys
+        import time
+        from unittest import mock
+        from backend import tray
+        app = tray.TrayApp(20128)
+        with mock.patch.dict(sys.modules, {"pystray": None}):
+            t0 = time.monotonic()
+            ok = app.start()
+            # 旧版会在这里 _ready.wait(3s) 卡满 3 秒；现在必须立刻返回 False
+            self.assertFalse(ok)
+            self.assertLess(time.monotonic() - t0, 0.5)
+
+    def test_tray_notify_buffered_until_ready(self):
+        from backend import tray
+        app = tray.TrayApp(20128)
+
+        class FakeIcon:
+            HAS_NOTIFICATION = True
+            def __init__(self):
+                self.visible = False
+                self.calls = []
+            def notify(self, message, title=None):
+                self.calls.append((title, message))
+
+        icon = FakeIcon()
+        app.icon = icon
+        # 图标未就绪：通知先暂存，不直接下发
+        app.notify("T1", "M1")
+        self.assertEqual(icon.calls, [])
+        app._on_ready(icon)
+        self.assertTrue(app._ready.is_set())
+        self.assertTrue(icon.visible)
+        self.assertEqual(icon.calls, [("T1", "M1")])
+        # 就绪后：直接下发
+        app.notify("T2", "M2")
+        self.assertEqual(icon.calls[-1], ("T2", "M2"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

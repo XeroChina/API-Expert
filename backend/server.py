@@ -1705,7 +1705,7 @@ async def settings_put(request: Request):
             patch["free_sources"] = freesearch.v2_to_legacy(norm)
     for k in ("port", "host", "auth_required", "default_strategy", "timeout_seconds",
               "connect_timeout", "cooldown_failures", "cooldown_seconds", "autostart",
-              "tray_on_close", "onboarded", "free_auto_check"):
+              "tray_on_close", "start_minimized", "onboarded", "free_auto_check"):
         if k in body:
             patch[k] = body[k]
     if "port" in patch:
@@ -1737,7 +1737,7 @@ async def settings_put(request: Request):
             except (TypeError, ValueError, OverflowError):
                 return JSONResponse({"detail": f"{k} 需为 {lo}-{hi} 之间的数字"}, status_code=400)
             patch[k] = n
-    for k in ("auth_required", "autostart", "tray_on_close", "onboarded", "free_auto_check"):
+    for k in ("auth_required", "autostart", "tray_on_close", "start_minimized", "onboarded", "free_auto_check"):
         if k in patch:
             patch[k] = bool(patch[k])
     if body.get("admin_password") is not None and body["admin_password"] != "":

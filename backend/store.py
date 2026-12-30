@@ -125,6 +125,7 @@ DEFAULT_SETTINGS = {
     "cooldown_seconds": 60,
     "autostart": False,
     "tray_on_close": False,  # 关闭主窗口时驻留托盘（默认直接退出）
+    "start_minimized": False,  # 启动时不显示主窗口，只显示托盘图标（服务照常启动）
     "free_sources": ["https://aihot.news/free-tokens", "https://jidan.si/deals/free-api"],  # 旧版检索源（v2 启用源的同步副本，供降级兼容）
     "free_sources_v2": [dict(s) for s in _fs.DEFAULT_SOURCES_V2],  # 免费资源检索源（v2：{id,type,name,url,enabled}，两类）
     "free_auto_check": True,  # 打开免费资源页时，距上次检索 >24h 自动静默检查一次（只更新缓存）
@@ -218,6 +219,11 @@ def sanitize_settings(settings: dict) -> list[str]:
         settings["free_auto_check"] = True
     elif not isinstance(settings.get("free_auto_check"), bool):
         revert("free_auto_check", "需为 true/false")
+    # start_minimized：缺失/None 静默默认 False（兼容旧配置与部分字典）；类型错误才告警回落
+    if settings.get("start_minimized") is None:
+        settings["start_minimized"] = False
+    elif not isinstance(settings.get("start_minimized"), bool):
+        revert("start_minimized", "需为 true/false")
 
     # 管理员口令必须为字符串
     if not isinstance(settings.get("admin_password"), str):

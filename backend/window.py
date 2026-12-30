@@ -11,6 +11,7 @@ v1.2 修复：
 - UI 重做：状态卡 + 三格指标卡 + 主/次按钮（hover）+ 复制网关地址 + 打开数据目录。
 """
 import os
+import queue
 import re
 import sys
 import threading
@@ -128,6 +129,8 @@ class MainWindow:
         self._geom_after = None
         self._last_normal_geom = None
         self._flash_after = None
+        # 托盘线程 → Tk 主线程的事件队列（pystray 回调不在主线程，不能直接操作 Tk）
+        self._ui_events: queue.Queue = queue.Queue()
 
         _enable_dpi_awareness()
         self.root = tk.Tk()
@@ -171,8 +174,13 @@ class MainWindow:
         # <Map> 兜底：从最小化/隐藏还原后若尺寸塌缩，恢复保存的几何
         self.root.bind("<Map>", self._on_root_map, add="+")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        # 托盘回调事件泵：每 50ms 在主线程处理一次托盘线程投递过来的显示/隐藏/退出请求
+        self.root.after(50, self._pump_ui_events)
         # 打开即自动启动服务
         self.root.after(200, self._auto_start)
+        # 启动时不显示主窗口，只显示托盘图标（服务照常自动启动）
+        if self.st.settings.get("start_minimized", False):
+            self.withdraw_to_tray()
 
     # ---------- 几何记忆 ----------
     def _on_root_configure(self, event):
@@ -315,8 +323,13 @@ class MainWindow:
         opts = tk.Frame(body, bg=BG)
         opts.grid(row=4, column=0, sticky="ew", padx=26, pady=(14, 0))
         self.var_tray = tk.BooleanVar(value=bool(self.st.settings.get("tray_on_close", False)))
+        self.var_start_min = tk.BooleanVar(value=bool(self.st.settings.get("start_minimized", False)))
         self.var_autostart = tk.BooleanVar(value=get_autostart())
         tk.Checkbutton(opts, text="关闭窗口时最小化到托盘（服务继续运行）", variable=self.var_tray,
+                       command=self.save_opts, bg=BG, fg=TEXT, selectcolor=BG2,
+                       activebackground=BG, activeforeground=TEXT,
+                       font=(FONT, 9), cursor="hand2").pack(anchor="w", pady=1)
+        tk.Checkbutton(opts, text="启动时不显示主窗口，只显示托盘图标", variable=self.var_start_min,
                        command=self.save_opts, bg=BG, fg=TEXT, selectcolor=BG2,
                        activebackground=BG, activeforeground=TEXT,
                        font=(FONT, 9), cursor="hand2").pack(anchor="w", pady=1)
@@ -468,7 +481,14 @@ class MainWindow:
         webbrowser.open(f"http://127.0.0.1:{self.port}/admin")
 
     def save_opts(self):
-        self.st.update_settings({"tray_on_close": bool(self.var_tray.get())})
+        # 勾选「启动时只显示托盘图标」时顺手打开「关闭时最小化到托盘」，
+        # 避免从托盘恢复主窗口后点关闭反而直接退出服务
+        if self.var_start_min.get() and not self.var_tray.get():
+            self.var_tray.set(True)
+        self.st.update_settings({
+            "tray_on_close": bool(self.var_tray.get()),
+            "start_minimized": bool(self.var_start_min.get()),
+        })
         set_autostart(bool(self.var_autostart.get()))
 
     def on_close(self):
@@ -477,41 +497,79 @@ class MainWindow:
         else:
             self.quit_all()
 
+    # ---------- 托盘（线程安全） ----------
+    def _enqueue_ui(self, event: str):
+        """托盘线程 → UI 线程：只投递事件，所有 Tk 操作统一由 _pump_ui_events 在主线程执行。"""
+        try:
+            self._ui_events.put_nowait(event)
+        except Exception:
+            pass
+
+    def _pump_ui_events(self):
+        if self._quitting:
+            return
+        try:
+            while True:
+                ev = self._ui_events.get_nowait()
+                if ev == "show":
+                    self._restore()
+                elif ev == "hide":
+                    self.withdraw_to_tray()
+                elif ev == "tray_fail":
+                    self._on_tray_failed()
+                elif ev == "quit":
+                    self.quit_all()
+                    return
+        except queue.Empty:
+            pass
+        if not self._quitting:
+            self.root.after(50, self._pump_ui_events)
+
     def withdraw_to_tray(self):
         if self.tray is None:
-            self.tray = TrayApp(self.port, on_show=self._restore, on_quit=self.quit_all,
-                                on_hide=self.withdraw_to_tray)
-            self.tray.start()
-            # 仅驻留托盘时提示一次，避免每次启动都弹通知
-            try:
-                self.tray.notify("API砖家仍在后台运行", "服务继续运行，点击托盘图标可恢复主窗口。")
-            except Exception:
-                pass
-        self.root.withdraw()
-
-    def _restore(self):
-        def _do():
-            try:
-                self.root.deiconify()
+            self.tray = TrayApp(self.port,
+                                on_show=lambda: self._enqueue_ui("show"),
+                                on_quit=lambda: self._enqueue_ui("quit"),
+                                on_hide=lambda: self._enqueue_ui("hide"),
+                                on_fail=lambda: self._enqueue_ui("tray_fail"))
+            if not self.tray.start():
+                # 托盘不可用：不要藏窗口，否则会变成找不到的无界面进程
+                self.tray = None
                 try:
-                    self.root.state("normal")
+                    self.root.deiconify()
                 except Exception:
                     pass
-                # 还原后重设保存的几何，避免 Windows 把窗口缩成标题栏
-                self._reapply_geometry(immediate=True)
-                self.root.lift()
-                self.root.attributes("-topmost", True)
-                if self._flash_after:
-                    try:
-                        self.root.after_cancel(self._flash_after)
-                    except Exception:
-                        pass
-                self._flash_after = self.root.after(
-                    250, lambda: self.root.attributes("-topmost", False))
-                self.root.focus_force()
+                return
+            # 图标尚未就绪时由 TrayApp 暂存，图标显示后再弹；调用本身不阻塞
+            self.tray.notify("API砖家仍在后台运行", "服务继续运行，点击托盘图标可恢复主窗口。")
+        self.root.withdraw()
+
+    def _on_tray_failed(self):
+        """托盘线程创建图标失败：重新显示主窗口，避免无界面驻留。"""
+        self.tray = None
+        self._restore()
+
+    def _restore(self):
+        try:
+            self.root.deiconify()
+            try:
+                self.root.state("normal")
             except Exception:
                 pass
-        self.root.after(0, _do)
+            # 还原后重设保存的几何，避免 Windows 把窗口缩成标题栏
+            self._reapply_geometry(immediate=True)
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+            if self._flash_after:
+                try:
+                    self.root.after_cancel(self._flash_after)
+                except Exception:
+                    pass
+            self._flash_after = self.root.after(
+                250, lambda: self.root.attributes("-topmost", False))
+            self.root.focus_force()
+        except Exception:
+            pass
 
     def quit_all(self):
         self._quitting = True
@@ -526,7 +584,7 @@ class MainWindow:
         except Exception:
             pass
         try:
-            if self.tray:
+            if self.tray and self.tray.icon:
                 self.tray.icon.stop()
         except Exception:
             pass
@@ -535,13 +593,6 @@ class MainWindow:
         except Exception:
             pass
         os._exit(0)
-
-    def _notify_tray(self, title: str, msg: str):
-        try:
-            if self.tray and self.tray.icon and self.tray.icon.HAS_NOTIFICATION:
-                self.tray.icon.notify(msg, title)
-        except Exception:
-            pass
 
     def run(self):
         self.root.mainloop()
