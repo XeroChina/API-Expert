@@ -3,7 +3,7 @@
 > 本地 AI API 聚合智能路由器（参考 [OmniRoute](https://github.com/cheaper-inference/OmniRoute) 的中文精简增强版）
 >
 > 把 OpenAI / DeepSeek / Kimi / 智谱 / 通义 / Ollama / 任意中转站聚合到**一个 OpenAI 兼容端点**，
-> 内置 19 条免费资源目录（小红书 Dots、书生·端砚、Agnes AI、魔搭、B站免Key 等），
+> 内置 25 条免费资源目录（小红书 Dots、书生·端砚、Agnes AI、魔搭、B站免Key、AMD Token Factory、Cohere 等），
 > 带智能降级、熔断、用量统计与玻璃拟态中文面板。数据不出本机。
 >
 > 专治各种 API 不服 —— **一块板砖，拍平所有接口。**
@@ -15,15 +15,17 @@
 - **降级链（别名）**：如 `gpt-4o → [OpenAI/gpt-4o → DeepSeek/deepseek-chat]`，一个模型名背后挂多条链
 - **熔断保护**：渠道连续失败自动进入冷却期，路由自动绕开，避免反复撞墙
 - **流式透传**：SSE 流式完整支持，流式在首字节前失败也会自动切换渠道
-- **🆓 免费资源目录（19 条）**：
-  - 大厂免费层：智谱 GLM-4-Flash、硅基流动、魔搭社区、书生·端砚、Gemini、Groq、OpenRouter :free、GitHub Models、NVIDIA NIM、Cerebras、Cloudflare Workers AI
-  - 限时免费：小红书 Dots（60 RPM/150万 TPM）、Agnes AI 全模态、面壁 MiniCPM、小米 MiMo TTS、腾讯 EdgeOne Makers（月 50 万 Token）
-  - 免 Key 公益：哔哩哔哩 Index-Translate、Pollinations
+- **🆓 免费资源目录（25 条）**：
+  - 大厂免费层：智谱 GLM-4-Flash、硅基流动、魔搭社区、书生·端砚、Gemini、Groq、OpenRouter :free、GitHub Models、NVIDIA NIM、Cerebras、Cloudflare Workers AI、Cohere、OpenCode Zen、Kilo Code、OVHcloud、Aion Labs
+  - 限时免费：小红书 Dots（60 RPM/150万 TPM）、Agnes AI 全模态、面壁 MiniCPM、小米 MiMo TTS、腾讯 EdgeOne Makers（月 50 万 Token）、AMD Radeon Cloud Token Factory（每日 pts 重置）
+  - 免 Key 公益：哔哩哔哩 Index-Translate、Pollinations、LLM7.io
   - 一键测速（无 Key 只测地址可达）→ 一键添加为渠道；支持自定义条目（可编辑）
-- **🌐 在线检索免费资源（手动触发）**：点一下「在线检索最新资源」，程序才联网抓取源页面
-  （默认 [aihot.news/free-tokens](https://aihot.news/free-tokens)，可在设置中增删源），解析出服务清单 →
-  自动标注哪些是新增/与已有目录重复 → 勾选导入为自定义条目 → 编辑补接口地址即可用。
-  平时不联网、不自动更新；源可以是普通网页（内置 aihot 解析器）或标准 JSON 目录
+- **🌐 在线检索免费资源（手动 + 24h 自动检查，确认才写入）**：点「在线检索最新资源」抓取启用的源，结果缓存并在免费资源页显示
+  「上次检索 / 源页面最新更新 / 有 N 条可更新」；**检索源分两类管理**（设置页）：
+  📄 网页类（内置适配 [aihot.news/free-tokens](https://aihot.news/free-tokens)、[jidan.si/deals/free-api](https://jidan.si/deals/free-api)，也支持 JSON 目录接口）与
+  🐙 GitHub 订阅类（`awesome-freellm-apis`、`FREE-LLM-API-Provider` 中文清单；支持粘贴仓库地址自动转 raw + jsDelivr 镜像兜底）。
+  每个源可单独启用/检测/删除/添加；与已有条目匹配且额度或核实日期不同时默认不勾选，勾选「更新已有」后只改白名单字段（额度/备注/入口/核对日期/类别），不产生重复条目。
+  打开免费资源页时若距上次检索 >24h 会在后台静默检查一次（只更新缓存与角标，不自动改目录；可在设置关闭）
 - **Key 加密存储**：渠道上游 Key 使用 Windows DPAPI 按登录用户加密落盘（旧明文配置自动一次性迁移）；旧配置自动升级为 Key 池格式
 - **Key 池轮换**：单渠道可填多把 Key，自动轮换；401/403/429 时自动换下一把，多账号免费额度叠加
 - **余额查询**：OpenRouter / DeepSeek / 硅基流动渠道一键查上游余额（渠道行「余额」按钮），其他服务商友好提示暂不支持
@@ -38,7 +40,7 @@
 
 | 方式 | 文件 | 说明 |
 | --- | --- | --- |
-| 安装程序 | `ZhuanJia-Setup-1.1.0.exe` | 装到 Program Files，带开始菜单 / 桌面快捷方式 / 卸载器 |
+| 安装程序 | `ZhuanJia-Setup-1.2.0.exe` | 装到 Program Files，带开始菜单 / 桌面快捷方式 / 卸载器 |
 | 便携版 | `ZhuanJia-Portable.exe` | 单文件双击即用，不写注册表，配置存 exe 旁 `data/`，拷走即用 |
 
 > 📖 **图文操作使用文档**：[docs/使用文档.html](docs/使用文档.html)（14 章节 + 走查截图 + 10 条 FAQ，浏览器直接打开；截图在同目录 ux/ 子文件夹，整包拷贝不影响阅读）
@@ -74,7 +76,7 @@ curl http://127.0.0.1:20128/v1/chat/completions ^
 - **后台模式**：`ZhuanJia.exe --headless`（无窗口纯后台，适合服务器/计划任务）
 - 主窗口内可随时「启动服务 / 停止服务 / 打开管理面板 / 开机自启」
 
-## 🆓 免费资源目录（核对日期 2026-11-28，以各官网为准）
+## 🆓 免费资源目录（核对日期 2026-12-30，以各官网为准）
 
 | 类型 | 服务 | 免费内容 |
 | --- | --- | --- |
@@ -96,6 +98,13 @@ curl http://127.0.0.1:20128/v1/chat/completions ^
 | 限时免费 | 小米 MiMo | TTS/声音克隆限免 |
 | 免 Key | 哔哩哔哩 Index-Translate | 免注册免 Key，图文翻译 |
 | 免 Key | Pollinations | 免注册直接调用 ⚠️ 不稳定 |
+| 免 Key | LLM7.io | 可匿名调用，免费 Key 仅提升限速 |
+| 限时免费 | AMD Radeon Cloud Token Factory | 每日 00:00（北京时间）重置 pts 额度，约 20 RPM/账号 |
+| 免费层 | Cohere | Trial Key 免费层（约 20 RPM），256K 上下文 |
+| 免费层 | OpenCode Zen | 免信用卡，约 9 个 free 模型 |
+| 免费层 | Kilo Code | 免信用卡，约 16 个免费模型，约 200 次/小时 |
+| 免费层 | OVHcloud AI Endpoints | 约 8 个免费模型，匿名约 2 RPM |
+| 免费层 | Aion Labs | 约 15 RPM / 每天 2 万 Token |
 
 ## ⚙️ 数据与配置
 

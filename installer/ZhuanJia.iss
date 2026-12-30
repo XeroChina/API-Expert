@@ -2,7 +2,7 @@
 ; 编译: ISCC.exe ZhuanJia.iss
 
 #define MyAppName "API砖家 ZhuanJia"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "ZhuanJia"
 #define MyAppExeName "ZhuanJia.exe"
 
