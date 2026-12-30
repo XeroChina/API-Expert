@@ -1281,5 +1281,56 @@ class LauncherPathTests(unittest.TestCase):
                 sys.modules.pop("ctypes", None)
 
 
+class WindowGeometryTests(unittest.TestCase):
+    """主窗口几何解析/夹取（纯函数，不依赖真实 GUI）。"""
+
+    def test_parse_valid(self):
+        from backend.window import parse_geometry
+        self.assertEqual(parse_geometry("520x560+100+80"), (520, 560, 100, 80))
+        self.assertEqual(parse_geometry(" 800x600-20-5 "), (800, 600, -20, -5))
+
+    def test_parse_invalid(self):
+        from backend.window import parse_geometry
+        for bad in ("", None, "abc", "12x12+0+0", "520x560", "520x560+1+2+3", 123):
+            self.assertIsNone(parse_geometry(bad))
+
+    def test_format_roundtrip(self):
+        from backend.window import format_geometry, parse_geometry
+        g = (640, 520, 12, 34)
+        self.assertEqual(parse_geometry(format_geometry(*g)), g)
+
+    def test_clamp_min_size_and_offscreen(self):
+        from backend.window import clamp_geometry, MIN_W, MIN_H
+        # 比最小尺寸还小 → 抬到最小尺寸
+        w, h, x, y = clamp_geometry(100, 100, 50, 50, 1920, 1080)
+        self.assertEqual((w, h), (MIN_W, MIN_H))
+        # 窗口跑到屏幕右下角外 → 拉回保证标题栏可见
+        w, h, x, y = clamp_geometry(600, 600, 5000, 4000, 1920, 1080)
+        self.assertLessEqual(x, 1920 - 80)
+        self.assertLessEqual(y, 1080 - 30)
+        # 左侧/上方为负坐标时至少露出 80px 宽标题栏
+        w, h, x, y = clamp_geometry(600, 600, -9999, -9999, 1920, 1080)
+        self.assertEqual(x, -(600 - 80))
+        self.assertEqual(y, 0)
+
+    def test_centered_geometry_on_screen(self):
+        from backend.window import centered_geometry
+        w, h, x, y = centered_geometry(520, 560, 1920, 1080)
+        self.assertGreaterEqual(x, 0)
+        self.assertGreaterEqual(y, 0)
+        self.assertLess(x + w, 1920)
+        self.assertLess(y + h, 1080)
+
+    def test_settings_sanitize_window_geometry(self):
+        from backend.store import sanitize_settings, DEFAULT_SETTINGS
+        s = dict(DEFAULT_SETTINGS)
+        s["window_geometry"] = "520x560+100+80"
+        sanitize_settings(s)
+        self.assertEqual(s["window_geometry"], "520x560+100+80")
+        s["window_geometry"] = "garbage!"
+        sanitize_settings(s)
+        self.assertEqual(s["window_geometry"], "")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

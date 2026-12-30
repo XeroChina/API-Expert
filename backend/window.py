@@ -3,8 +3,16 @@
 
 布局说明（修复记录）：所有控件在 _build 内一次性创建完毕；
 轮询循环均带异常保护，任何一处 UI 异常不会中断状态刷新。
+
+v1.2 修复：
+- 去掉 resizable(False, False)：固定尺寸 + Windows 高分屏缩放下，最小化→还原会被系统
+  回退成只剩标题栏的最小尺寸；现改为可缩放 + minsize + 几何记忆（<Configure> 防抖保存、
+  <Map>/托盘还原时按保存值重设）。
+- UI 重做：状态卡 + 三格指标卡 + 主/次按钮（hover）+ 复制网关地址 + 打开数据目录。
 """
 import os
+import re
+import sys
 import threading
 import webbrowser
 import tkinter as tk
@@ -16,6 +24,7 @@ from .tray import TrayApp, get_autostart, set_autostart
 BG = "#0f1222"
 BG2 = "#161a2e"
 PANEL = "#1a1f36"
+PANEL_HOVER = "#232a4a"
 BORDER = "#2c3357"
 TEXT = "#e6e9f5"
 MUTED = "#8b93b5"
@@ -24,6 +33,86 @@ ACCENT2 = "#5b8cff"
 OK = "#34d399"
 ERR = "#f87171"
 WARN = "#fbbf24"
+
+FONT = "Microsoft YaHei UI"
+
+# 逻辑像素（96dpi 基准），实际按屏幕缩放换算
+DEFAULT_W, DEFAULT_H = 520, 560
+MIN_W, MIN_H = 460, 500
+
+_GEOM_RE = re.compile(r"^(\d{3,5})x(\d{3,5})([+-]\d{1,5})([+-]\d{1,5})$")
+
+
+# ---------- 纯函数：几何解析（可单测） ----------
+
+def parse_geometry(s):
+    """解析 'WxH+X+Y'，合法返回 (w, h, x, y)，非法/空返回 None。"""
+    if not isinstance(s, str):
+        return None
+    m = _GEOM_RE.match(s.strip())
+    if not m:
+        return None
+    w, h = int(m.group(1)), int(m.group(2))
+    if w <= 0 or h <= 0:
+        return None
+    x = int(m.group(3))
+    y = int(m.group(4))
+    # 正则要求 [+-] 前缀；"+100" 形式 int 可解析，"+-" 不匹配；"-100" 需补回负号
+    if m.group(3).startswith("-"):
+        x = -abs(x)
+    if m.group(4).startswith("-"):
+        y = -abs(y)
+    return w, h, x, y
+
+
+def format_geometry(w, h, x, y) -> str:
+    return f"{int(w)}x{int(h)}+{int(x)}+{int(y)}"
+
+
+def clamp_geometry(w, h, x, y, screen_w, screen_h, min_w=MIN_W, min_h=MIN_H,
+                   default_w=DEFAULT_W, default_h=DEFAULT_H):
+    """把几何夹到合理范围：尺寸不小于最小尺寸、窗口标题栏始终留在屏幕内。"""
+    try:
+        w = int(w)
+        h = int(h)
+    except (TypeError, ValueError):
+        w, h = default_w, default_h
+    w = max(w, min_w)
+    h = max(h, min_h)
+    # 尺寸不超过屏幕太多（防止误存超大值）
+    w = min(w, max(min_w, screen_w))
+    h = min(h, max(min_h, screen_h))
+    try:
+        x = int(x)
+        y = int(y)
+    except (TypeError, ValueError):
+        x = (screen_w - w) // 2
+        y = (screen_h - h) // 2
+    # 保证标题栏可见：至少露出 80px 宽、30px 高
+    x = max(-(w - 80), min(x, screen_w - 80))
+    y = max(0, min(y, screen_h - 30))
+    return w, h, x, y
+
+
+def centered_geometry(w, h, screen_w, screen_h):
+    """首次运行：水平居中、垂直略偏上（给任务栏留空间）。"""
+    x = max(0, (screen_w - w) // 2)
+    y = max(0, (screen_h - h) // 2 - 40)
+    return w, h, x, y
+
+
+def _enable_dpi_awareness():
+    """Windows 高分屏：让窗口按物理像素渲染而不是被系统位图拉伸（发虚）。"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)  # PROCESS_SYSTEM_DPI_AWARE
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
 
 
 class MainWindow:
@@ -34,19 +123,40 @@ class MainWindow:
         self.st = store_mod.get_store()
         self.tray = None
         self._quitting = False
+        self._started_once = False
+        self._bg_error = None
+        self._geom_after = None
+        self._last_normal_geom = None
+        self._flash_after = None
 
+        _enable_dpi_awareness()
         self.root = tk.Tk()
         self.root.title(APP_NAME)
         self.root.configure(bg=BG)
-        self.root.resizable(False, False)
-        # 高分屏适配：按 tk 缩放因子放大窗口，避免内容溢出被裁掉
+        self.root.resizable(True, True)
+
+        # 高分屏适配：按实际 DPI 换算逻辑尺寸
         try:
-            scale = float(self.root.tk.call("tk", "scaling")) / 1.3333  # 相对 96dpi
+            scale = float(self.root.winfo_fpixels("1i")) / 96.0
             scale = max(1.0, min(scale, 2.5))
         except Exception:
             scale = 1.0
-        w, h = int(460 * scale), int(430 * scale)
-        self.root.geometry(f"{w}x{h}")
+        self._scale = scale
+        self._min_w, self._min_h = int(MIN_W * scale), int(MIN_H * scale)
+        self.root.minsize(self._min_w, self._min_h)
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        w, h = int(DEFAULT_W * scale), int(DEFAULT_H * scale)
+
+        saved = parse_geometry(self.st.settings.get("window_geometry", ""))
+        if saved:
+            w, h, x, y = clamp_geometry(*saved, sw, sh,
+                                        min_w=self._min_w, min_h=self._min_h,
+                                        default_w=w, default_h=h)
+        else:
+            w, h, x, y = centered_geometry(w, h, sw, sh)
+        self._last_normal_geom = (w, h, x, y)
+        self.root.geometry(format_geometry(w, h, x, y))
+
         try:
             from . import store as sm
             ico = os.path.normpath(os.path.join(sm.resource_dir(), "..", "assets", "zhuanjia.ico"))
@@ -55,76 +165,229 @@ class MainWindow:
         except Exception:
             pass
         self._build()
+
+        # 窗口几何：<Configure> 防抖保存（只处理 root 自身，取消旧句柄避免事件风暴）
+        self.root.bind("<Configure>", self._on_root_configure, add="+")
+        # <Map> 兜底：从最小化/隐藏还原后若尺寸塌缩，恢复保存的几何
+        self.root.bind("<Map>", self._on_root_map, add="+")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         # 打开即自动启动服务
         self.root.after(200, self._auto_start)
 
+    # ---------- 几何记忆 ----------
+    def _on_root_configure(self, event):
+        if event.widget is not self.root:
+            return
+        try:
+            if self.root.state() != "normal":
+                return
+            w, h = self.root.winfo_width(), self.root.winfo_height()
+            if w < self._min_w or h < self._min_h:
+                return  # 最小化过程/未完成布局的中间态，不记
+            self._last_normal_geom = (w, h, self.root.winfo_x(), self.root.winfo_y())
+        except Exception:
+            return
+        try:
+            if self._geom_after:
+                self.root.after_cancel(self._geom_after)
+        except Exception:
+            pass
+        self._geom_after = self.root.after(300, self._save_geometry)
+
+    def _save_geometry(self):
+        self._geom_after = None
+        g = self._last_normal_geom
+        if not g or self._quitting:
+            return
+        try:
+            self.st.update_settings({"window_geometry": format_geometry(*g)})
+        except Exception:
+            pass
+
+    def _on_root_map(self, event):
+        if event.widget is not self.root:
+            return
+        try:
+            if self.root.state() != "normal":
+                return
+            w, h = self.root.winfo_width(), self.root.winfo_height()
+            if w < self._min_w or h < self._min_h:
+                self.root.after(15, self._reapply_geometry)
+        except Exception:
+            pass
+
+    def _reapply_geometry(self, immediate=False):
+        g = self._last_normal_geom
+        if not g:
+            return
+        try:
+            w, h, x, y = clamp_geometry(*g, self.root.winfo_screenwidth(), self.root.winfo_screenheight(),
+                                        min_w=self._min_w, min_h=self._min_h)
+            self.root.geometry(format_geometry(w, h, x, y))
+            if immediate:
+                self.root.update_idletasks()
+        except Exception:
+            pass
+
     # ---------- UI ----------
+    def _card(self, parent, **kw):
+        return tk.Frame(parent, bg=PANEL, highlightbackground=BORDER, highlightthickness=1, **kw)
+
     def _build(self):
         r = self.root
-        pad = dict(bg=BG)
+        r.grid_columnconfigure(0, weight=1)
+        r.grid_rowconfigure(0, weight=1)
+        body = tk.Frame(r, bg=BG)
+        body.grid(row=0, column=0, sticky="nsew")
+        body.grid_columnconfigure(0, weight=1)
 
-        tk.Label(r, text="🧱 API砖家", font=("Segoe UI", 21, "bold"), fg=TEXT, **pad).pack(pady=(24, 2))
-        tk.Label(r, text="本地 API 聚合智能路由器 · 服务随窗口运行",
-                 font=("Segoe UI", 10), fg=MUTED, bg=BG).pack(pady=(0, 16))
+        # 顶部标题
+        head = tk.Frame(body, bg=BG)
+        head.grid(row=0, column=0, sticky="ew", padx=26, pady=(22, 12))
+        head.grid_columnconfigure(0, weight=1)
+        title_line = tk.Frame(head, bg=BG)
+        title_line.grid(row=0, column=0, sticky="w")
+        tk.Label(title_line, text="🧱 API砖家", font=(FONT, 20, "bold"), fg=TEXT, bg=BG).pack(side="left")
+        tk.Label(title_line, text=f" v{__version__} ", font=(FONT, 9, "bold"), fg=ACCENT2, bg=BG2,
+                 padx=6, pady=2).pack(side="left", padx=(8, 0), pady=(8, 0))
+        tk.Label(head, text="本地 API 聚合智能路由器 · 服务随窗口运行",
+                 font=(FONT, 10), fg=MUTED, bg=BG).grid(row=1, column=0, sticky="w", pady=(4, 0))
 
-        # 状态条
-        status_bar = tk.Frame(r, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
-        status_bar.pack(fill="x", padx=28, ipady=10)
-        self.canvas_dot = tk.Canvas(status_bar, width=14, height=14, bg=PANEL, highlightthickness=0)
-        self.canvas_dot.pack(side="left", padx=(16, 8), pady=8)
-        self.lbl_status = tk.Label(status_bar, text="正在启动服务…", font=("Segoe UI", 11, "bold"),
-                                   fg=MUTED, bg=PANEL)
-        self.lbl_status.pack(side="left")
-        self.lbl_url = tk.Label(status_bar, text="", font=("Consolas", 10), fg=MUTED, bg=PANEL)
-        self.lbl_url.pack(side="right", padx=14)
+        # 状态卡
+        status_card = self._card(body)
+        status_card.grid(row=1, column=0, sticky="ew", padx=26)
+        status_card.grid_columnconfigure(1, weight=1)
+        self.canvas_dot = tk.Canvas(status_card, width=16, height=16, bg=PANEL, highlightthickness=0)
+        self.canvas_dot.grid(row=0, column=0, padx=(14, 8), pady=(12, 2), sticky="w")
+        self.lbl_status = tk.Label(status_card, text="正在启动服务…", font=(FONT, 11, "bold"),
+                                   fg=MUTED, bg=PANEL, anchor="w")
+        self.lbl_status.grid(row=0, column=1, sticky="w", pady=(12, 2))
+        self.btn_running = tk.Button(status_card, text="打开已运行实例", font=(FONT, 9),
+                                     bg=ACCENT, fg="#fff", activebackground=ACCENT2, activeforeground="#fff",
+                                     relief="flat", cursor="hand2", padx=8, pady=3,
+                                     command=self.open_dashboard)
 
-        # 微缩仪表：今日用量 + 渠道健康
-        dash = tk.Frame(r, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
-        dash.pack(fill="x", padx=28, pady=(10, 0), ipady=8)
-        self.lbl_dash = tk.Label(dash, text="今日请求 - · 成功率 - · 渠道 -/-",
-                                 font=("Segoe UI", 10), fg=MUTED, bg=PANEL)
-        self.lbl_dash.pack(anchor="w", padx=16)
+        url_row = tk.Frame(status_card, bg=PANEL)
+        url_row.grid(row=1, column=0, columnspan=2, sticky="ew", padx=14, pady=(0, 10))
+        url_row.grid_columnconfigure(0, weight=1)
+        self.lbl_url = tk.Label(url_row, text="", font=("Consolas", 10), fg=MUTED, bg=PANEL, anchor="w")
+        self.lbl_url.grid(row=0, column=0, sticky="w")
+        self.btn_copy = tk.Button(url_row, text="复制地址", font=(FONT, 9), bg=PANEL_HOVER, fg=TEXT,
+                                  activebackground=BORDER, activeforeground=TEXT, relief="flat",
+                                  cursor="hand2", padx=10, pady=3,
+                                  command=lambda: self.copy_text(self._gateway_url(), self.btn_copy))
+        self.btn_copy.grid(row=0, column=1, sticky="e")
+        self._bind_hover_keep(self.btn_copy, PANEL_HOVER, BORDER)
 
-        # 按钮区
-        btns = tk.Frame(r, bg=BG)
-        btns.pack(fill="x", padx=28, pady=18)
-        self.btn_panel = tk.Button(btns, text="打开管理面板", font=("Segoe UI", 11, "bold"),
-                                   bg=ACCENT, fg="#fff", activebackground=ACCENT2,
-                                   relief="flat", cursor="hand2", pady=9,
+        # 三格指标卡
+        metrics = tk.Frame(body, bg=BG)
+        metrics.grid(row=2, column=0, sticky="ew", padx=26, pady=(10, 0))
+        for i in range(3):
+            metrics.grid_columnconfigure(i, weight=1, uniform="m")
+        self.mv_total = self._metric_card(metrics, 0, "今日请求")
+        self.mv_rate = self._metric_card(metrics, 1, "成功率")
+        self.mv_channels = self._metric_card(metrics, 2, "渠道健康")
+
+        # 主按钮 + 次按钮
+        btns = tk.Frame(body, bg=BG)
+        btns.grid(row=3, column=0, sticky="ew", padx=26, pady=(16, 0))
+        btns.grid_columnconfigure(0, weight=1, uniform="b")
+        btns.grid_columnconfigure(1, weight=1, uniform="b")
+        self.btn_panel = tk.Button(btns, text="打开管理面板", font=(FONT, 11, "bold"),
+                                   bg=ACCENT, fg="#fff", activebackground=ACCENT2, activeforeground="#fff",
+                                   relief="flat", cursor="hand2", pady=10,
                                    command=self.open_dashboard)
-        self.btn_panel.pack(fill="x")
-        row = tk.Frame(btns, bg=BG)
-        row.pack(fill="x", pady=(10, 0))
-        self.btn_toggle = tk.Button(row, text="停止服务", font=("Segoe UI", 10),
-                                    bg=PANEL, fg=TEXT, activebackground=BG2,
-                                    relief="flat", cursor="hand2", pady=7,
-                                    command=self.toggle_server)
-        self.btn_toggle.pack(side="left", fill="x", expand=True, ipadx=8)
-        self.btn_exit = tk.Button(row, text="退出程序", font=("Segoe UI", 10),
-                                  bg=PANEL, fg=ERR, activebackground=BG2,
-                                  relief="flat", cursor="hand2", pady=7,
-                                  command=self.quit_all)
-        self.btn_exit.pack(side="left", fill="x", expand=True, padx=(10, 0), ipadx=8)
+        self.btn_panel.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self._bind_hover_keep(self.btn_panel, ACCENT, ACCENT2)
+        self.btn_copy_gw = tk.Button(btns, text="复制网关地址", font=(FONT, 10), bg=PANEL, fg=TEXT,
+                                     activebackground=PANEL_HOVER, activeforeground=TEXT, relief="flat",
+                                     cursor="hand2", pady=8,
+                                     command=lambda: self.copy_text(self._gateway_url(), self.btn_copy_gw))
+        self.btn_copy_gw.grid(row=1, column=0, sticky="ew", pady=(10, 0), padx=(0, 5))
+        self._bind_hover_keep(self.btn_copy_gw, PANEL, PANEL_HOVER)
+        self.btn_toggle = tk.Button(btns, text="停止服务", font=(FONT, 10), bg=PANEL, fg=TEXT,
+                                    activebackground=PANEL_HOVER, activeforeground=TEXT, relief="flat",
+                                    cursor="hand2", pady=8, command=self.toggle_server)
+        self.btn_toggle.grid(row=1, column=1, sticky="ew", pady=(10, 0), padx=(5, 0))
+        self._bind_hover_keep(self.btn_toggle, PANEL, PANEL_HOVER)
 
         # 勾选项
-        opts = tk.Frame(r, bg=BG)
-        opts.pack(fill="x", padx=28, pady=(4, 0))
+        opts = tk.Frame(body, bg=BG)
+        opts.grid(row=4, column=0, sticky="ew", padx=26, pady=(14, 0))
         self.var_tray = tk.BooleanVar(value=bool(self.st.settings.get("tray_on_close", False)))
         self.var_autostart = tk.BooleanVar(value=get_autostart())
         tk.Checkbutton(opts, text="关闭窗口时最小化到托盘（服务继续运行）", variable=self.var_tray,
                        command=self.save_opts, bg=BG, fg=TEXT, selectcolor=BG2,
                        activebackground=BG, activeforeground=TEXT,
-                       font=("Segoe UI", 9), cursor="hand2").pack(anchor="w", pady=2)
+                       font=(FONT, 9), cursor="hand2").pack(anchor="w", pady=1)
         tk.Checkbutton(opts, text="开机自动启动", variable=self.var_autostart,
                        command=self.save_opts, bg=BG, fg=TEXT, selectcolor=BG2,
                        activebackground=BG, activeforeground=TEXT,
-                       font=("Segoe UI", 9), cursor="hand2").pack(anchor="w", pady=2)
+                       font=(FONT, 9), cursor="hand2").pack(anchor="w", pady=1)
 
-        tk.Label(r, text=f"v{__version__} · 数据目录: {store_mod.data_dir()}",
-                 font=("Segoe UI", 8), fg=MUTED, bg=BG, wraplength=400, justify="left").pack(side="bottom", pady=(0, 10))
+        # 页脚：退出 + 数据目录
+        foot = tk.Frame(body, bg=BG)
+        foot.grid(row=5, column=0, sticky="ew", padx=26, pady=(14, 12))
+        foot.grid_columnconfigure(0, weight=1)
+        data_line = tk.Label(foot, text=f"数据目录: {store_mod.data_dir()}", font=(FONT, 8),
+                             fg=MUTED, bg=BG, anchor="w")
+        data_line.grid(row=0, column=0, sticky="w")
+        self.btn_data = tk.Button(foot, text="打开数据目录", font=(FONT, 8), bg=BG, fg=ACCENT2,
+                                  activebackground=BG, activeforeground=TEXT, relief="flat",
+                                  cursor="hand2", bd=0, highlightthickness=0, command=self.open_data_dir)
+        self.btn_data.grid(row=0, column=1, sticky="e")
+        self.btn_exit = tk.Button(foot, text="退出程序", font=(FONT, 9), bg=BG, fg=ERR,
+                                  activebackground=BG2, activeforeground=ERR, relief="flat",
+                                  cursor="hand2", bd=0, highlightthickness=0, command=self.quit_all)
+        self.btn_exit.grid(row=0, column=2, sticky="e", padx=(12, 0))
 
         self.root.after(1500, self._refresh_dash)  # 之后由 _refresh_dash 每 30 秒自续
+
+    def _bind_hover_keep(self, widget, normal_bg, hover_bg):
+        """hover 只改背景，不覆盖按钮自身可能的临时文字/禁用态。"""
+        widget.bind("<Enter>", lambda e: widget.config(bg=hover_bg) if str(widget["state"]) != "disabled" else None)
+        widget.bind("<Leave>", lambda e: widget.config(bg=normal_bg))
+
+    def _metric_card(self, parent, col, caption):
+        card = self._card(parent)
+        card.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 5, 0 if col == 2 else 5))
+        val = tk.Label(card, text="-", font=(FONT, 15, "bold"), fg=TEXT, bg=PANEL)
+        val.pack(anchor="w", padx=12, pady=(8, 0))
+        tk.Label(card, text=caption, font=(FONT, 8), fg=MUTED, bg=PANEL).pack(anchor="w", padx=12, pady=(0, 8))
+        return val
+
+    # ---------- 行为辅助 ----------
+    def _gateway_url(self) -> str:
+        return f"http://{self.host}:{self.port}/v1"
+
+    def copy_text(self, text: str, btn=None):
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.root.update_idletasks()
+            if btn is not None:
+                old = btn.cget("text")
+                btn.config(text="已复制 ✓")
+
+                def _reset():
+                    try:
+                        btn.config(text=old)
+                    except Exception:
+                        pass
+                btn.after(1500, _reset)
+        except Exception:
+            pass
+
+    def open_data_dir(self):
+        try:
+            d = store_mod.data_dir()
+            os.makedirs(d, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(d)  # noqa: S606 - 打开本机数据目录
+            else:
+                webbrowser.open("file://" + d)
+        except Exception:
+            pass
 
     # ---------- 微缩仪表 ----------
     def _refresh_dash(self):
@@ -135,7 +398,9 @@ class MainWindow:
             chans = self.st.config["channels"]
             enabled = sum(1 for c in chans if c.get("enabled", True))
             rate = f"{(t['success'] / t['total'] * 100):.0f}%" if t["total"] else "-"
-            self.lbl_dash.config(text=f"今日请求 {t['total']} · 成功率 {rate} · 渠道 {enabled}/{len(chans)}")
+            self.mv_total.config(text=str(t["total"]))
+            self.mv_rate.config(text=rate)
+            self.mv_channels.config(text=f"{enabled}/{len(chans)}")
         except Exception:
             pass
         self.root.after(30000, self._refresh_dash)
@@ -160,20 +425,24 @@ class MainWindow:
         try:
             if self.runner.occupied:
                 color, txt = WARN, "端口被占用（可能已有实例在运行）"
-                url = f"http://127.0.0.1:{self.port}"
+                url = f"http://127.0.0.1:{self.port}/v1"
                 self.btn_toggle.config(text="重试启动", state="normal")
+                self.btn_running.grid(row=0, column=2, padx=(0, 10), pady=(10, 0))
             elif self.runner.running:
                 color, txt = OK, "服务运行中"
                 url = f"http://{self.host}:{self.port}/v1"
                 self.btn_toggle.config(text="停止服务", state="normal")
+                self.btn_running.grid_remove()
             elif getattr(self, "_bg_error", None):
                 color, txt = ERR, f"服务启动失败：{self._bg_error[:60]}"
                 url = ""
                 self.btn_toggle.config(text="重试启动", state="normal")
+                self.btn_running.grid_remove()
             else:
-                color, txt = ERR if self._started_once else MUTED, "服务已停止"
+                color, txt = (ERR if self._started_once else MUTED), "服务已停止"
                 url = ""
                 self.btn_toggle.config(text="启动服务", state="normal")
+                self.btn_running.grid_remove()
             self.lbl_status.config(text=txt, fg=color)
             self.lbl_url.config(text=url)
             self._draw_dot(color)
@@ -182,12 +451,10 @@ class MainWindow:
         if not self._quitting:
             self.root.after(800, self._poll_status)
 
-    _started_once = False
-
     def _draw_dot(self, color):
         c = self.canvas_dot
         c.delete("all")
-        c.create_oval(2, 2, 12, 12, fill=color, outline="")
+        c.create_oval(2, 2, 14, 14, fill=color, outline="")
 
     def toggle_server(self):
         self._bg_error = None
@@ -215,13 +482,45 @@ class MainWindow:
         if self.tray is None:
             self.tray = TrayApp(self.port, on_show=self._restore, on_quit=self.quit_all)
             self.tray.start()
+            # 仅驻留托盘时提示一次，避免每次启动都弹通知
+            try:
+                self.tray.notify("API砖家仍在后台运行", "服务继续运行，点击托盘图标可恢复主窗口。")
+            except Exception:
+                pass
         self.root.withdraw()
 
     def _restore(self):
-        self.root.after(0, lambda: (self.root.deiconify(), self.root.lift(), self.root.focus_force()))
+        def _do():
+            try:
+                self.root.deiconify()
+                try:
+                    self.root.state("normal")
+                except Exception:
+                    pass
+                # 还原后重设保存的几何，避免 Windows 把窗口缩成标题栏
+                self._reapply_geometry(immediate=True)
+                self.root.lift()
+                self.root.attributes("-topmost", True)
+                if self._flash_after:
+                    try:
+                        self.root.after_cancel(self._flash_after)
+                    except Exception:
+                        pass
+                self._flash_after = self.root.after(
+                    250, lambda: self.root.attributes("-topmost", False))
+                self.root.focus_force()
+            except Exception:
+                pass
+        self.root.after(0, _do)
 
     def quit_all(self):
         self._quitting = True
+        # 退出前保存窗口几何
+        try:
+            if self._last_normal_geom:
+                self.st.update_settings({"window_geometry": format_geometry(*self._last_normal_geom)})
+        except Exception:
+            pass
         try:
             self.runner.stop()
         except Exception:

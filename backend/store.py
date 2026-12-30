@@ -2,6 +2,7 @@
 """配置持久化(JSON) + 请求日志/统计(SQLite)。"""
 import json
 import os
+import re
 import secrets
 import sqlite3
 import sys
@@ -123,6 +124,7 @@ DEFAULT_SETTINGS = {
     "autostart": False,
     "tray_on_close": False,  # 关闭主窗口时驻留托盘（默认直接退出）
     "free_sources": ["https://aihot.news/free-tokens", "https://jidan.si/deals/free-api"],  # 免费资源检索源
+    "window_geometry": "",  # 主窗口几何 "WxH+X+Y"（空=首次居中）
     "onboarded": False,  # 是否已完成首次引导向导
 }
 
@@ -213,6 +215,13 @@ def sanitize_settings(settings: dict) -> list[str]:
     fs = settings.get("free_sources")
     if not isinstance(fs, list) or not all(isinstance(x, str) for x in fs):
         revert("free_sources", "需为网址列表")
+
+    # window_geometry：空字符串或 "WxH+X+Y" 形式；缺失/None 静默补空（兼容旧配置与部分字典）
+    wg = settings.get("window_geometry")
+    if wg is None:
+        settings["window_geometry"] = ""
+    elif not isinstance(wg, str) or (wg.strip() and not re.match(r"^\d{3,5}x\d{3,5}[+-]\d{1,5}[+-]\d{1,5}$", wg.strip())):
+        revert("window_geometry", "需为 WxH+X+Y 格式")
     return warns
 
 
