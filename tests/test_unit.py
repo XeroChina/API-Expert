@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -603,6 +604,80 @@ class TestKeySequence(unittest.TestCase):
             self.assertEqual(seq2[0], seq[1])
         finally:
             p1.stop(); p2.stop()
+
+
+class TestQuotaAwareRouting(unittest.TestCase):
+    """阶段 5 D1b：quota_aware 按剩余额度排序；免费耗尽渠道被跳过（绝不转付费）。"""
+
+    def setUp(self):
+        self.channels = [
+            ch("c1", "A", models=("m",), priority=10),
+            ch("c2", "B", models=("m",), priority=20),
+            ch("c3", "C", models=("m",), priority=30),
+        ]
+        now = time.time()
+        self.channels[0]["quota"] = {"quota_type": "free_tier", "remaining": 500, "quota_unit": "tokens", "last_updated": now}
+        self.channels[1]["quota"] = {"quota_type": "free_tier", "remaining": 8000, "quota_unit": "tokens", "last_updated": now}
+        self.channels[2]["quota"] = {"quota_type": "free_tier", "remaining": 0, "quota_unit": "tokens", "last_updated": now}
+        cfg = make_cfg(self.channels, settings_over={"default_strategy": "quota_aware"})
+        self.patches = inject(cfg)
+        from backend import router_engine
+        self.re = router_engine
+        self.re.breaker = self.re.CircuitBreaker()
+
+    def tearDown(self):
+        release(self.patches)
+
+    def test_quota_aware_orders_by_remaining_and_skips_exhausted(self):
+        usable, skipped = self.re.candidates_for_detail("m")
+        self.assertEqual([c["id"] for c, _ in usable], ["c2", "c1"])
+        self.assertEqual([s["channel_id"] for s in skipped], ["c3"])
+
+    def test_unknown_quota_keeps_priority_in_middle(self):
+        # c2 额度过期（未知）→ 已知剩余的 c1 排前面，未知的 c2 排中间
+        self.channels[1]["quota"]["last_updated"] = 0
+        usable, _ = self.re.candidates_for_detail("m")
+        self.assertEqual([c["id"] for c, _ in usable], ["c1", "c2"])
+
+    def test_all_exhausted_returns_empty_not_paid(self):
+        for c in self.channels[:2]:
+            c["quota"]["free_exhausted"] = True
+        usable, skipped = self.re.candidates_for_detail("m")
+        self.assertEqual(usable, [])
+        self.assertEqual(len(skipped), 3)
+
+    def test_paid_channel_never_skipped(self):
+        self.channels[2]["quota"]["quota_type"] = "paid"
+        usable, _ = self.re.candidates_for_detail("m")
+        self.assertIn("c3", [c["id"] for c, _ in usable])
+
+
+class TestStrategyValidation(unittest.TestCase):
+    """阶段 5 D1b：default_strategy 只接受白名单内的策略名。"""
+
+    def setUp(self):
+        self.cfg = make_cfg(settings_over={"admin_password": ""})
+        self.patches = inject(self.cfg)
+        from backend import store as store_mod
+        fake = store_mod.get_store()
+        fake.update_settings = lambda patch: self.cfg["settings"].update(patch)
+        fake.save = lambda: None
+        from fastapi.testclient import TestClient
+        from backend import server
+        self.client = TestClient(server.app)
+
+    def tearDown(self):
+        self.client.close()
+        release(self.patches)
+
+    def test_accepts_quota_aware(self):
+        r = self.client.put("/admin/api/settings", json={"default_strategy": "quota_aware"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.cfg["settings"]["default_strategy"], "quota_aware")
+
+    def test_rejects_unknown_strategy(self):
+        r = self.client.put("/admin/api/settings", json={"default_strategy": "magic"})
+        self.assertEqual(r.status_code, 400)
 
 
 class TestQuotaModel(unittest.TestCase):

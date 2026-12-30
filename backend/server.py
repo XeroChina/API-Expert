@@ -1107,6 +1107,10 @@ async def settings_put(request: Request):
         if not (1 <= p <= 65535):
             return JSONResponse({"detail": "端口范围 1-65535"}, status_code=400)
         patch["port"] = p
+    if "default_strategy" in patch:
+        from .router_engine import STRATEGIES
+        if patch["default_strategy"] not in STRATEGIES:
+            return JSONResponse({"detail": "不支持的路由策略"}, status_code=400)
     if body.get("admin_password") is not None and body["admin_password"] != "":
         patch["admin_password"] = str(body["admin_password"])[:128]
     if body.get("clear_admin_password"):
