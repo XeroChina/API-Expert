@@ -306,15 +306,15 @@ def apply_headers(channel: dict, headers, now: float | None = None):
 
 
 def detect_exhausted_error(status_code: int | None, message: str = "") -> bool:
-    """上游报错是否属于「额度用尽/需充值」语义（429/402/403）。"""
+    """上游报错是否属于「额度用尽/需充值」语义（429/402/403）。
+
+    只看上游原始报错（去掉 gateway 自己拼接的「（提示：…）」），避免把普通限流或
+    Key 无效提示里的「额度用尽 / 欠费」字样误判成免费额度耗尽。"""
     if status_code == 402:
         return True
     if status_code not in (429, 403):
         return False
-    m = (message or "").lower()
-    if status_code == 403:
-        # 去掉上游拼接的通用提示，避免「是否过期或欠费」误判为额度用尽
-        m = m.split("（提示")[0]
+    m = (message or "").lower().split("（提示")[0]
     return any(h in m for h in _EXHAUST_HINTS)
 
 

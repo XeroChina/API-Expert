@@ -680,6 +680,94 @@ class TestStrategyValidation(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
 
 
+class TestFreeExhaustedRouting(unittest.TestCase):
+    """阶段 5 D2b：免费额度用尽 → 标记并降级到下一免费候选；全耗尽 → 明确报错，绝不转付费。"""
+
+    def setUp(self):
+        self.cfg = make_cfg(settings_over={"admin_password": "", "auth_required": False})
+        now = time.time()
+        self.cfg["channels"] = [
+            {**ch("a", "FreeA", models=("m",), priority=1),
+             "quota": {"quota_type": "free_tier", "remaining": 100, "quota_unit": "tokens", "last_updated": now}},
+            {**ch("b", "FreeB", models=("m",), priority=2),
+             "quota": {"quota_type": "free_tier", "remaining": 100, "quota_unit": "tokens", "last_updated": now}},
+        ]
+        self.patches = inject(self.cfg)
+        from backend import store as store_mod
+        fake = store_mod.get_store()
+        fake.saved = 0
+        fake.save = lambda: setattr(fake, "saved", fake.saved + 1)
+        fake.channel_keys = lambda c: [c.get("api_key")] if c.get("api_key") else []
+        fake.log_request = lambda **kw: None
+        from fastapi.testclient import TestClient
+        from backend import server, router_engine
+        self.server = server
+        router_engine.breaker = router_engine.CircuitBreaker()
+        self.client = TestClient(server.app)
+
+    def tearDown(self):
+        self.client.close()
+        release(self.patches)
+
+    def test_detect_exhausted_error_semantics(self):
+        from backend import quota as qm
+        d = qm.detect_exhausted_error
+        self.assertTrue(d(402, "Payment Required"))
+        self.assertTrue(d(429, "You exceeded your current quota, please check your plan"))
+        self.assertTrue(d(429, "额度已用尽，请充值"))
+        # 普通限流（含 gateway 拼接的提示文字）不算耗尽
+        self.assertFalse(d(429, "Rate limit exceeded, retry in 20s（提示：触发限流/额度用尽，稍后重试或检查免费额度余量）"))
+        # Key 无效的 403 提示里带「欠费」字样，也不能误判
+        self.assertFalse(d(403, "Invalid API key（提示：API Key 无效或未授权 —— 是否已过期或欠费）"))
+        self.assertFalse(d(401, "invalid api key"))
+
+    def test_exhausted_429_marks_and_falls_back_to_next_free(self):
+        from backend import upstream
+        calls = []
+
+        async def fake_chat_once(ch, payload):
+            calls.append(ch["name"])
+            if ch["name"] == "FreeA":
+                raise upstream.UpstreamError(
+                    "[FreeA] HTTP 429: You exceeded your current quota（提示：触发限流/额度用尽，稍后重试或检查免费额度余量）",
+                    status_code=429)
+            return ({"choices": [{"message": {"content": "hi"}}],
+                     "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}}, 12, {})
+
+        with mock.patch.object(upstream, "chat_once", side_effect=fake_chat_once):
+            r = self.client.post("/v1/chat/completions",
+                                 json={"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers.get("X-Route-Channel"), "FreeB")
+        self.assertEqual(calls, ["FreeA", "FreeB"])
+        self.assertTrue(self.cfg["channels"][0]["quota"]["free_exhausted"])
+        # 第二次请求：FreeA 直接跳过（不再打上游），FreeB 按 usage 实扣
+        calls.clear()
+        with mock.patch.object(upstream, "chat_once", side_effect=fake_chat_once):
+            r2 = self.client.post("/v1/chat/completions",
+                                  json={"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(calls, ["FreeB"])
+        self.assertEqual(self.cfg["channels"][1]["quota"]["remaining"], 90.0)  # 两次成功各扣 5 tokens
+
+    def test_all_exhausted_returns_429_without_calling_upstream(self):
+        self.cfg["channels"][0]["quota"]["free_exhausted"] = True
+        self.cfg["channels"][1]["quota"]["remaining"] = 0
+        from backend import upstream
+        calls = []
+
+        async def boom(ch, payload):
+            calls.append(1)
+            return ({}, 1, {})
+
+        with mock.patch.object(upstream, "chat_once", side_effect=boom):
+            r = self.client.post("/v1/chat/completions",
+                                 json={"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(r.status_code, 429)
+        self.assertEqual(calls, [])  # 一个上游都没打：不会静默改用付费
+        self.assertIn("免费", r.text)
+
+
 class TestQuotaLedger(unittest.TestCase):
     """阶段 5 D2a：额度账本（响应后实扣 / L1 响应头解析 / 并发锁）。"""
 

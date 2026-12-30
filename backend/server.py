@@ -23,7 +23,7 @@ from . import freesearch
 from . import balance as balance_mod
 from . import quota as quota_mod
 from .presets import PRESETS
-from .router_engine import UpstreamError, breaker, candidates_for, candidates_overview
+from .router_engine import UpstreamError, breaker, candidates_for, candidates_for_detail, candidates_overview
 
 app = FastAPI(title=APP_NAME, version=__version__, docs_url=None, redoc_url=None)
 
@@ -242,12 +242,29 @@ def _quota_settle(st, channel: dict, headers: dict | None, usage: dict | None):
         print(f"[quota] 结算失败: {type(e).__name__}: {e}", file=sys.stderr)
 
 
+def _quota_mark_exhausted(st, channel: dict):
+    """免费类渠道额度用尽（D2b）：标记 free_exhausted 并落盘，后续路由直接跳过该渠道。"""
+    quota_mod.mark_exhausted(channel)
+    try:
+        st.save()
+    except Exception as e:
+        print(f"[quota] 保存耗尽标记失败: {type(e).__name__}: {e}", file=sys.stderr)
+
+
+def _exhausted_error_message(model: str, skipped: list[dict]) -> str:
+    """全部候选都因免费额度耗尽被跳过时的明确报错（绝不静默改用付费）。"""
+    detail = "；".join(f"{s['channel']}：{s['reason']}" for s in skipped)
+    return f"模型「{model}」的免费渠道额度均已用尽，已停止路由（不会自动改用付费）：{detail}"
+
+
 async def _chat_once(payload, model, client_ip, t0):
     errors = []
-    route_steps = []
-    candidates = candidates_for(model)
+    candidates, skipped = candidates_for_detail(model)
     if not candidates:
+        if skipped:
+            return _err_response(_exhausted_error_message(model, skipped), 429)
         return _err_response(f"模型「{model}」没有可路由的渠道，请在面板添加渠道或配置路由规则", 404)
+    route_steps = [f"跳过 {s['channel']}：{s['reason']}" for s in skipped]
     st = store_mod.get_store()
     for idx, (channel, target_model) in enumerate(candidates, 1):
         body = await _pick_candidate_payload(payload, channel, target_model)
@@ -262,10 +279,17 @@ async def _chat_once(payload, model, client_ip, t0):
                 used_key = key
                 break
             except UpstreamError as e:
-                # 认证/限流类错误且还有下一把 Key → 同渠道换 Key 重试
+                # 认证/限流类错误且还有下一把 Key → 同渠道换 Key 重试（多 Key 可叠加免费额度）
                 if e.status_code in (401, 403, 429) and k_i < len(key_seq) - 1:
                     route_steps.append(f"候选{idx} {channel['name']} Key#{k_i + 1} 失败({e.status_code})，换下一把")
                     continue
+                # 免费类渠道额度用尽（D2b）→ 标记耗尽并降级到下一免费候选，绝不改用付费
+                if quota_mod.is_free(quota_mod.read(channel)) and quota_mod.detect_exhausted_error(e.status_code, str(e)):
+                    _quota_mark_exhausted(st, channel)
+                    errors.append(str(e))
+                    route_steps.append(f"候选{idx} {channel['name']} 免费额度用尽，已标记并跳过")
+                    data = None
+                    break
                 breaker.record_failure(channel["id"], str(e))
                 errors.append(str(e))
                 route_steps.append(f"候选{idx} {channel['name']} 失败({e.status_code or '异常'})")
@@ -296,13 +320,16 @@ async def _chat_once(payload, model, client_ip, t0):
 
 
 async def _chat_stream(request: Request, payload, model, client_ip, t0):
-    candidates = candidates_for(model)
-    if not candidates:
+    cands, skipped = candidates_for_detail(model)
+    if not cands:
+        if skipped:
+            return _err_response(_exhausted_error_message(model, skipped), 429)
         return _err_response(f"模型「{model}」没有可路由的渠道", 404)
+    candidates = cands
 
     async def gen():
         errors = []
-        route_steps = []
+        route_steps = [f"跳过 {s['channel']}：{s['reason']}" for s in skipped]
         req_summary = _summarize_request(payload)
         st = store_mod.get_store()
         for idx, (channel, target_model) in enumerate(candidates, 1):
@@ -321,6 +348,13 @@ async def _chat_stream(request: Request, payload, model, client_ip, t0):
                     if e.status_code in (401, 403, 429) and k_i < len(key_seq) - 1:
                         route_steps.append(f"候选{idx} {channel['name']} Key#{k_i + 1} 失败({e.status_code})，换下一把")
                         continue
+                    # 免费类渠道额度用尽 → 标记耗尽并降级到下一免费候选，绝不改用付费
+                    if quota_mod.is_free(quota_mod.read(channel)) and quota_mod.detect_exhausted_error(e.status_code, str(e)):
+                        _quota_mark_exhausted(st, channel)
+                        errors.append(str(e))
+                        route_steps.append(f"候选{idx} {channel['name']} 免费额度用尽，已标记并跳过")
+                        resp = None
+                        break
                     breaker.record_failure(channel["id"], str(e))
                     errors.append(str(e))
                     route_steps.append(f"候选{idx} {channel['name']} 失败({e.status_code or '异常'})")
@@ -388,8 +422,10 @@ async def embeddings(request: Request):
     except Exception:
         return _err_response("请求体不是合法 JSON", 400)
     model = payload.get("model") or ""
-    candidates = candidates_for(model)
+    candidates, skipped = candidates_for_detail(model)
     if not candidates:
+        if skipped:
+            return _err_response(_exhausted_error_message(model, skipped), 429)
         return _err_response(f"模型「{model}」没有可路由的渠道", 404)
     t0 = time.time()
     errors = []
@@ -399,6 +435,10 @@ async def embeddings(request: Request):
         try:
             data, resp_headers = await upstream.embeddings_once(channel, body)
         except UpstreamError as e:
+            if quota_mod.is_free(quota_mod.read(channel)) and quota_mod.detect_exhausted_error(e.status_code, str(e)):
+                _quota_mark_exhausted(store_mod.get_store(), channel)
+                errors.append(str(e))
+                continue
             breaker.record_failure(channel["id"], str(e))
             errors.append(str(e))
             continue
