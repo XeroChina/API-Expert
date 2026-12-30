@@ -13,23 +13,25 @@ const $$ = (sel) => [...document.querySelectorAll(sel)];
   updateThemeToggle();
 })();
 
+function applyTheme(theme) {
+  if (theme === "light") document.documentElement.setAttribute("data-theme", "light");
+  else document.documentElement.removeAttribute("data-theme");
+  localStorage.setItem("zj_theme", theme);
+  updateThemeToggle();
+  // 图表颜色已读 CSS 变量：切换主题后立即重绘，让坐标轴/图例颜色跟随
+  if ($(".view:not(.hidden)")?.dataset.view === "dashboard") loadOverview();
+}
+
 function updateThemeToggle() {
-  const btn = $("#theme-toggle");
-  if (!btn) return;
   const isLight = document.documentElement.getAttribute("data-theme") === "light";
-  btn.textContent = isLight ? "☀️" : "🌙";
-  btn.title = isLight ? "切换为深色主题" : "切换为浅色主题";
+  $$(".theme-seg").forEach((b) =>
+    b.classList.toggle("active", b.dataset.theme === (isLight ? "light" : "dark")));
 }
 
 document.addEventListener("click", (e) => {
-  const btn = e.target.closest?.("#theme-toggle");
-  if (!btn) return;
-  const isLight = document.documentElement.getAttribute("data-theme") === "light";
-  const next = isLight ? "dark" : "light";
-  if (next === "light") document.documentElement.setAttribute("data-theme", "light");
-  else document.documentElement.removeAttribute("data-theme");
-  localStorage.setItem("zj_theme", next);
-  updateThemeToggle();
+  const seg = e.target.closest?.(".theme-seg");
+  if (!seg) return;
+  applyTheme(seg.dataset.theme);
 });
 
 let ADMIN_TOKEN = localStorage.getItem("sr_admin_token") || "";
@@ -78,6 +80,9 @@ function fmtTokens(n) {
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function cssVar(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 
 /* ---------------- 登录 ---------------- */
@@ -152,9 +157,9 @@ function renderTrend(series) {
     },
     options: {
       responsive: true, maintainAspectRatio: false, animation: false,
-      scales: { x: { ticks: { color: "#8b93b5", maxTicksLimit: 12 }, grid: { color: "rgba(44,51,87,.5)" } },
-                y: { beginAtZero: true, ticks: { color: "#8b93b5", precision: 0 }, grid: { color: "rgba(44,51,87,.5)" } } },
-      plugins: { legend: { labels: { color: "#c8cdf0" } } },
+      scales: { x: { ticks: { color: cssVar("--chart-tick"), maxTicksLimit: 12 }, grid: { color: cssVar("--chart-grid") } },
+                y: { beginAtZero: true, ticks: { color: cssVar("--chart-tick"), precision: 0 }, grid: { color: cssVar("--chart-grid") } } },
+      plugins: { legend: { labels: { color: cssVar("--chart-legend") } } },
     },
   });
 }
@@ -170,8 +175,8 @@ function renderChannelChart(chans) {
     },
     options: {
       indexAxis: "y", responsive: true, maintainAspectRatio: false, animation: false,
-      scales: { x: { beginAtZero: true, ticks: { color: "#8b93b5", precision: 0 }, grid: { color: "rgba(44,51,87,.5)" } },
-                y: { ticks: { color: "#c8cdf0" }, grid: { display: false } } },
+      scales: { x: { beginAtZero: true, ticks: { color: cssVar("--chart-tick"), precision: 0 }, grid: { color: cssVar("--chart-grid") } },
+                y: { ticks: { color: cssVar("--chart-legend") }, grid: { display: false } } },
       plugins: { legend: { display: false } },
     },
   });
@@ -551,11 +556,17 @@ async function loadPlaygroundModels() {
   $("#gw-url").textContent = location.origin + "/v1";
 }
 
+function routeChipHTML(m) {
+  return `<span class="route-chip">via ${esc(m.route)} · ${m.latency != null ? m.latency : ""}ms</span>`;
+}
+
+function msgHTML(m) {
+  return `<div class="msg ${m.role}"><span class="msg-text">${esc(m.content)}</span>${m.route ? routeChipHTML(m) : ""}</div>`;
+}
+
 function pgRender() {
   const box = $("#pg-messages");
-  box.innerHTML = pgMessages.map((m) => `
-    <div class="msg ${m.role}">${esc(m.content)}
-      ${m.route ? `<span class="route-chip">via ${esc(m.route)} · ${m.latency || ""}ms</span>` : ""}</div>`).join("");
+  box.innerHTML = pgMessages.map(msgHTML).join("");
   box.scrollTop = box.scrollHeight;
 }
 
@@ -592,6 +603,7 @@ async function pgSend() {
         route: decodeURIComponent(resp.headers.get("X-Route-Channel") || "") || null,
         latency: Math.round(performance.now() - t0),
       });
+      pgRender();
     } else {
       const msg = { role: "assistant", content: "", route: null, latency: null };
       pgMessages.push(msg);
@@ -601,6 +613,10 @@ async function pgSend() {
         throw new Error(data.error?.message || `HTTP ${resp.status}`);
       }
       msg.route = resp.headers.get("X-Route-Channel");
+      pgRender(); // 首次渲染空的 assistant 消息（含路由 chip）
+      const box = $("#pg-messages");
+      const msgEl = box.lastElementChild;
+      const textEl = msgEl.querySelector(".msg-text");
       const reader = resp.body.getReader();
       const dec = new TextDecoder();
       let buf = "";
@@ -614,7 +630,12 @@ async function pgSend() {
           const s = line.trim();
           if (s.startsWith(":")) { // SSE 注释：渠道标识
             const m = s.match(/^:\s*channel=(.+?)(?:\s+model=|$)/);
-            if (m && !msg.route) msg.route = m[1];
+            if (m && !msg.route) {
+              msg.route = m[1];
+              const chip = msgEl.querySelector(".route-chip");
+              if (chip) chip.innerHTML = routeChipHTML(msg);
+              else msgEl.insertAdjacentHTML("beforeend", routeChipHTML(msg));
+            }
             continue;
           }
           if (!s.startsWith("data:")) continue;
@@ -625,12 +646,15 @@ async function pgSend() {
             if (obj.error) throw new Error(obj.error.message || "流式错误");
             const delta = obj.choices?.[0]?.delta?.content || "";
             msg.content += delta;
-            pgRender();
+            textEl.textContent = msg.content; // 增量更新，避免整段重建 + 重放入场动画
+            box.scrollTop = box.scrollHeight;
           } catch (e) { if (e.message && !e.message.includes("JSON")) throw e; }
         }
       }
       msg.latency = Math.round(performance.now() - t0);
-      pgRender();
+      const chip = msgEl.querySelector(".route-chip");
+      if (chip) chip.innerHTML = routeChipHTML(msg);
+      box.scrollTop = box.scrollHeight;
     }
   } catch (e) {
     pgMessages.push({ role: "error", content: "❌ " + e.message });
@@ -639,7 +663,11 @@ async function pgSend() {
 }
 $("#pg-send").addEventListener("click", pgSend);
 $("#pg-input").addEventListener("keydown", (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") pgSend();
+  if (e.isComposing || e.keyCode === 229) return; // 中文输入法组合态，回车选字不误发
+  if (e.key !== "Enter") return;
+  if (e.shiftKey) return; // Shift+Enter 换行
+  e.preventDefault();
+  pgSend(); // Enter / Ctrl+Enter / Cmd+Enter 均发送
 });
 
 /* ---------------- 免费资源在线检索 ---------------- */
