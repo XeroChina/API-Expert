@@ -605,5 +605,48 @@ class TestKeySequence(unittest.TestCase):
             p1.stop(); p2.stop()
 
 
+class TestQuotaModel(unittest.TestCase):
+    """阶段 5 D1a：quota 字段归一化 + 渠道配置保留 + 面板状态文案。"""
+
+    def setUp(self):
+        from backend import quota
+        self.q = quota
+
+    def test_normalize_defaults_and_illegal(self):
+        q = self.q.normalize({"quota_type": "bogus", "quota_unit": "x", "reset_cycle": "weekly",
+                              "remaining": "-5", "rpm_limit": "abc"})
+        self.assertEqual(q["quota_type"], "paid")
+        self.assertEqual(q["quota_unit"], "tokens")
+        self.assertEqual(q["reset_cycle"], "none")
+        self.assertEqual(q["remaining"], 0.0)  # 负数夹到 0
+        self.assertEqual(q["rpm_limit"], 0)
+        self.assertEqual(q["free_exhausted"], False)
+
+    def test_normalize_keeps_valid(self):
+        q = self.q.normalize({"quota_type": "free_tier", "remaining": "5000", "quota_unit": "requests",
+                              "reset_cycle": "daily", "rpm_limit": "60", "tpm_limit": "1000"})
+        self.assertEqual(q["remaining"], 5000.0)
+        self.assertEqual(q["rpm_limit"], 60)
+        self.assertEqual(q["tpm_limit"], 1000)
+        self.assertEqual(q["reset_cycle"], "daily")
+
+    def test_sanitize_keeps_quota(self):
+        from backend.server import _channel_sanitize
+        c = _channel_sanitize({"name": "x", "base_url": "http://x/v1", "models": ["m"],
+                               "quota": {"quota_type": "free_tier", "remaining": 100}})
+        self.assertEqual(c["quota"]["quota_type"], "free_tier")
+        self.assertEqual(c["quota"]["remaining"], 100.0)
+
+    def test_state_text_paid_and_free(self):
+        paid = {"id": "a", "quota": {"quota_type": "paid"}}
+        self.assertEqual(self.q.state(paid)["text"], "付费/不限额")
+        free = {"id": "b", "quota": {"quota_type": "free_tier", "remaining": 2000, "quota_unit": "tokens",
+                                     "reset_cycle": "daily", "last_updated": 0}}
+        st = self.q.state(free, now=1_000_000.0)
+        self.assertIn("剩余 2,000 tokens", st["text"])
+        self.assertIn("每日重置", st["text"])
+        self.assertTrue(st["stale"])  # last_updated=0 → 过期
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

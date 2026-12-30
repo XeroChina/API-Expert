@@ -20,6 +20,7 @@ from . import upstream
 from . import freecatalog
 from . import freesearch
 from . import balance as balance_mod
+from . import quota as quota_mod
 from .presets import PRESETS
 from .router_engine import UpstreamError, breaker, candidates_for, candidates_overview
 
@@ -459,7 +460,7 @@ async def channels_list(request: Request):
     snap = breaker.snapshot()
     out = []
     for c in st.config["channels"]:
-        item = {**c, "breaker": snap.get(c["id"], {})}
+        item = {**c, "breaker": snap.get(c["id"], {}), "quota_state": quota_mod.state(c)}
         # 不向面板回传加密 Key 内容，只告知 Key 数量
         keys = st.channel_keys(c)
         item["api_key"] = ""
@@ -496,6 +497,7 @@ def _channel_sanitize(body: dict) -> dict:
         "enabled": bool(body.get("enabled", True)),
         "timeout": float(body["timeout"]) if body.get("timeout") not in (None, "") else None,
         "note": body.get("note") or "",
+        "quota": quota_mod.normalize(body.get("quota")),
         "created_at": body.get("created_at") or int(time.time()),
     }
 
