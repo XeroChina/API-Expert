@@ -680,6 +680,105 @@ class TestStrategyValidation(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
 
 
+class TestQuotaLedger(unittest.TestCase):
+    """阶段 5 D2a：额度账本（响应后实扣 / L1 响应头解析 / 并发锁）。"""
+
+    def setUp(self):
+        from backend import quota
+        self.q = quota
+
+    def test_parse_reset_formats(self):
+        now = 1_700_000_000.0
+        self.assertAlmostEqual(self.q.parse_reset("58s", now), now + 58)
+        self.assertAlmostEqual(self.q.parse_reset("1m30s", now), now + 90)
+        self.assertAlmostEqual(self.q.parse_reset("500ms", now), now + 0.5)
+        self.assertAlmostEqual(self.q.parse_reset("1767100000", now), 1_767_100_000.0)
+        self.assertAlmostEqual(self.q.parse_reset("1767100000000", now), 1_767_100_000.0)
+        self.assertAlmostEqual(self.q.parse_reset("60", now), now + 60)
+        self.assertIsNone(self.q.parse_reset("", now))
+        self.assertIsNone(self.q.parse_reset("soon", now))
+
+    def test_parse_rate_headers_case_insensitive(self):
+        now = 1_700_000_000.0
+        h = {"X-RateLimit-Remaining-Requests": "7", "X-RateLimit-Reset": "58s",
+             "x-ratelimit-remaining-tokens": "4200"}
+        p = self.q.parse_rate_headers(h, now)
+        self.assertEqual(p["remaining_requests"], 7)
+        self.assertEqual(p["remaining_tokens"], 4200)
+        self.assertAlmostEqual(p["reset_at"], now + 58)
+        self.assertEqual(self.q.parse_rate_headers({"content-type": "application/json"}, now), {})
+
+    def test_apply_headers_prefers_configured_unit(self):
+        now = time.time()
+        ch = {"id": "a", "quota": {"quota_type": "free_tier", "quota_unit": "tokens", "remaining": 1000,
+                                   "last_updated": now}}
+        upd = self.q.apply_headers(ch, {"x-ratelimit-remaining-requests": "9",
+                                        "x-ratelimit-remaining-tokens": "800"}, now)
+        self.assertEqual(upd["remaining"], 800)
+        self.assertEqual(ch["quota"]["quota_unit"], "tokens")
+        # 只有 requests 头且本地剩余未知 → 采用 requests 口径
+        ch2 = {"id": "b", "quota": {"quota_type": "free_tier", "quota_unit": "tokens"}}
+        self.q.apply_headers(ch2, {"x-ratelimit-remaining-requests": "5"}, now)
+        self.assertEqual(ch2["quota"]["quota_unit"], "requests")
+        self.assertEqual(ch2["quota"]["remaining"], 5.0)
+
+    def test_apply_headers_zero_marks_free_exhausted(self):
+        ch = {"id": "a", "quota": {"quota_type": "free_tier", "quota_unit": "requests", "remaining": 3,
+                                   "last_updated": time.time()}}
+        self.q.apply_headers(ch, {"x-ratelimit-remaining-requests": "0"})
+        self.assertTrue(ch["quota"]["free_exhausted"])
+
+    def test_record_usage_tokens_and_requests(self):
+        now = time.time()
+        ch = {"id": "a", "quota": {"quota_type": "free_tier", "quota_unit": "tokens", "remaining": 1000,
+                                   "last_updated": now}}
+        self.assertTrue(self.q.record_usage(ch, total_tokens=300, now=now))
+        self.assertEqual(ch["quota"]["remaining"], 700.0)
+        ch2 = {"id": "b", "quota": {"quota_type": "free_tier", "quota_unit": "requests", "remaining": 2,
+                                    "last_updated": now}}
+        self.q.record_usage(ch2, total_tokens=999, requests=1, now=now)
+        self.assertEqual(ch2["quota"]["remaining"], 1.0)
+        self.q.record_usage(ch2, requests=1, now=now)
+        self.assertEqual(ch2["quota"]["remaining"], 0.0)
+        self.assertTrue(ch2["quota"]["free_exhausted"])
+        # 未知剩余不扣减、不报错
+        ch3 = {"id": "c", "quota": {"quota_type": "free_tier"}}
+        self.assertFalse(self.q.record_usage(ch3, total_tokens=10, now=now))
+
+    def test_concurrent_usage_no_lost_update(self):
+        import threading
+        now = time.time()
+        ch = {"id": "a", "quota": {"quota_type": "free_tier", "quota_unit": "requests", "remaining": 1000,
+                                   "last_updated": now}}
+
+        def worker():
+            for _ in range(100):
+                self.q.record_usage(ch, requests=1, now=now)
+
+        ts = [threading.Thread(target=worker) for _ in range(10)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(ch["quota"]["remaining"], 0.0)  # 1000 次并发扣减，无丢失
+
+    def test_settle_header_wins_over_usage_double_count(self):
+        from backend.server import _quota_settle
+        now = time.time()
+        cfg = make_cfg()
+        fake = FakeStore(cfg)
+        saves = []
+        fake.save = lambda: saves.append(1)
+        ch = {"id": "a", "name": "A", "quota": {"quota_type": "free_tier", "quota_unit": "tokens",
+                                                 "remaining": 1000, "last_updated": now}}
+        _quota_settle(fake, ch, {"x-ratelimit-remaining-tokens": "900"}, {"total_tokens": 50})
+        self.assertEqual(ch["quota"]["remaining"], 900.0)  # 响应头为准，不再重复扣 50
+        self.assertEqual(len(saves), 1)
+        _quota_settle(fake, ch, {}, {"total_tokens": 50})
+        self.assertEqual(ch["quota"]["remaining"], 850.0)  # 无响应头 → 按 usage 实扣
+        self.assertEqual(len(saves), 2)
+
+
 class TestQuotaModel(unittest.TestCase):
     """阶段 5 D1a：quota 字段归一化 + 渠道配置保留 + 面板状态文案。"""
 

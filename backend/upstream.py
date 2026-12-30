@@ -82,7 +82,7 @@ def _error_from_response(status: int, body: bytes, channel_name: str) -> Upstrea
 
 
 async def chat_once(channel: dict, payload: dict):
-    """非流式请求。成功返回 (响应dict, 耗时ms)；失败抛 UpstreamError。"""
+    """非流式请求。成功返回 (响应dict, 耗时ms, 响应头dict)；失败抛 UpstreamError。"""
     client = await get_client()
     url = _base_url(channel) + "/chat/completions"
     t0 = time.time()
@@ -96,7 +96,7 @@ async def chat_once(channel: dict, payload: dict):
         data = resp.json()
     except Exception as e:
         raise UpstreamError(f"[{channel['name']}] 响应不是合法 JSON") from e
-    return data, int((time.time() - t0) * 1000)
+    return data, int((time.time() - t0) * 1000), dict(resp.headers)
 
 
 async def chat_stream(channel: dict, payload: dict):
@@ -168,6 +168,7 @@ class StreamTee:
 
 
 async def embeddings_once(channel: dict, payload: dict):
+    """成功返回 (响应dict, 响应头dict)；失败抛 UpstreamError。"""
     client = await get_client()
     url = _base_url(channel) + "/embeddings"
     try:
@@ -176,7 +177,7 @@ async def embeddings_once(channel: dict, payload: dict):
         raise UpstreamError(f"[{channel['name']}] 连接失败: {type(e).__name__}") from e
     if resp.status_code >= 400:
         raise _error_from_response(resp.status_code, resp.content, channel["name"])
-    return resp.json()
+    return resp.json(), dict(resp.headers)
 
 
 async def probe_reachable(channel: dict, timeout_seconds: float = 15.0):

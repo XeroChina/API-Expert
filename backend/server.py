@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import secrets
+import sys
 import time
 import urllib.parse
 from pathlib import Path
@@ -226,6 +227,21 @@ def _with_key(channel: dict, key: str | None) -> dict:
     return ch
 
 
+def _quota_settle(st, channel: dict, headers: dict | None, usage: dict | None):
+    """响应后结算额度账本（D2a）：优先采用响应头给出的 post-request 余额（L1），
+    没有可用响应头余额时再按 usage 实扣（L0）。有变更才落盘；账本异常绝不影响主请求。"""
+    try:
+        upd = quota_mod.apply_headers(channel, headers) if headers else None
+        changed = upd is not None
+        if not (upd and upd.get("remaining") is not None):
+            total = int((usage or {}).get("total_tokens") or 0)
+            changed = quota_mod.record_usage(channel, total_tokens=total) or changed
+        if changed:
+            st.save()
+    except Exception as e:  # 账本只是辅助，失败不阻断请求
+        print(f"[quota] 结算失败: {type(e).__name__}: {e}", file=sys.stderr)
+
+
 async def _chat_once(payload, model, client_ip, t0):
     errors = []
     route_steps = []
@@ -239,9 +255,10 @@ async def _chat_once(payload, model, client_ip, t0):
         data = None
         latency_ms = 0
         used_key = None
+        resp_headers = {}
         for k_i, key in enumerate(key_seq or [None]):
             try:
-                data, latency_ms = await upstream.chat_once(_with_key(channel, key), body)
+                data, latency_ms, resp_headers = await upstream.chat_once(_with_key(channel, key), body)
                 used_key = key
                 break
             except UpstreamError as e:
@@ -260,6 +277,7 @@ async def _chat_once(payload, model, client_ip, t0):
         _mark_key_success(st, channel, used_key or "")
         route_steps.append(f"候选{idx} {channel['name']} 成功")
         usage = _extract_usage(data)
+        _quota_settle(st, channel, resp_headers, usage)
         st.log_request(
             channel_id=channel["id"], channel_name=channel["name"], model=model,
             alias=model, status="success", status_code=200, latency_ms=latency_ms,
@@ -292,10 +310,12 @@ async def _chat_stream(request: Request, payload, model, client_ip, t0):
             key_seq = _channel_key_sequence(st, channel)
             resp = None
             used_key = None
+            stream_headers = {}
             for k_i, key in enumerate(key_seq or [None]):
                 try:
                     resp = await upstream.chat_stream(_with_key(channel, key), body)
                     used_key = key
+                    stream_headers = dict(resp.headers)
                     break
                 except UpstreamError as e:
                     if e.status_code in (401, 403, 429) and k_i < len(key_seq) - 1:
@@ -321,6 +341,7 @@ async def _chat_stream(request: Request, payload, model, client_ip, t0):
             except Exception as e:  # 流中断
                 err_txt = f"[{channel['name']}] 流中断: {type(e).__name__}"
                 if started:
+                    _quota_settle(st, channel, stream_headers, tee.usage or tee._estimated_usage())
                     st.log_request(channel_id=channel["id"], channel_name=channel["name"], model=model,
                                    status="error", latency_ms=int((time.time() - t0) * 1000),
                                    stream=True, error=err_txt, client_ip=client_ip,
@@ -336,6 +357,7 @@ async def _chat_stream(request: Request, payload, model, client_ip, t0):
             pt = usage.get("prompt_tokens", 0) or 0
             ct = usage.get("completion_tokens", 0) or 0
             _mark_key_success(st, channel, used_key or "")
+            _quota_settle(st, channel, stream_headers, {**usage, "total_tokens": usage.get("total_tokens", pt + ct)})
             st.log_request(channel_id=channel["id"], channel_name=channel["name"], model=model,
                            status="success", status_code=200, latency_ms=int((time.time() - t0) * 1000),
                            stream=True, prompt_tokens=pt, completion_tokens=ct,
@@ -375,7 +397,7 @@ async def embeddings(request: Request):
         body = dict(payload)
         body["model"] = target_model
         try:
-            data = await upstream.embeddings_once(channel, body)
+            data, resp_headers = await upstream.embeddings_once(channel, body)
         except UpstreamError as e:
             breaker.record_failure(channel["id"], str(e))
             errors.append(str(e))
@@ -383,6 +405,7 @@ async def embeddings(request: Request):
         breaker.record_success(channel["id"])
         latency_ms = int((time.time() - t0) * 1000)
         usage = _extract_usage(data)
+        _quota_settle(store_mod.get_store(), channel, resp_headers, usage)
         store_mod.get_store().log_request(channel_id=channel["id"], channel_name=channel["name"],
                                           model=model, status="success", status_code=200,
                                           latency_ms=latency_ms, client_ip=request.client.host if request.client else "",
@@ -625,7 +648,7 @@ async def channels_test(cid: str, request: Request):
         result["models_note"] = str(e)
     try:
         if ch.get("models"):
-            data, lat = await upstream.chat_once(ch, {
+            data, lat, _ = await upstream.chat_once(ch, {
                 "model": ch["models"][0],
                 "messages": [{"role": "user", "content": "hi"}],
                 "max_tokens": 1,
@@ -872,7 +895,7 @@ async def _test_free_entry(entry: dict, api_key: str = "") -> dict:
     except UpstreamError:
         pass
     try:
-        data, lat = await upstream.chat_once(ch, {
+        data, lat, _ = await upstream.chat_once(ch, {
             "model": entry["models"][0],
             "messages": [{"role": "user", "content": "hi"}],
             "max_tokens": 1,
