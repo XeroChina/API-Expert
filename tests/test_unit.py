@@ -358,6 +358,47 @@ class TestFreesearch(unittest.TestCase):
     def test_classify_points(self):
         self.assertEqual(self.fs._classify("TRAE 每天签到领 100 积分"), "points")
         self.assertEqual(self.fs._classify("某模型限时免费开放"), "limited")
+        # 「试用/体验版」不判 junk，仍是可 API 调用的 tier
+        self.assertEqual(self.fs._classify("Zed 14 天试用"), "tier")
+
+    def test_parse_ld_json_offers(self):
+        html = '''<html><head><script type="application/ld+json">
+        {"@type":"CollectionPage","mainEntity":{"@type":"ItemList","itemListElement":[
+          {"item":{"@type":"Offer","name":"Groq 免费层 每分钟 20 次（20 次）","seller":{"name":"Groq"},"url":"https://groq.com"}},
+          {"item":{"@type":"Offer","name":"某音乐 · 每天签到领 500 积分（500 积分）","seller":{"name":"某音乐"},"url":"https://music.example"}}
+        ]}}
+        </script></head></html>'''
+        items = self.fs.parse_ld_json(html)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["kind"], "tier")
+        self.assertEqual(items[1]["kind"], "points")
+        self.assertEqual(items[1]["name"], "某音乐")  # 取 " · " 左侧作名称
+        self.assertEqual(items[0]["signup"], "https://groq.com")
+
+    def test_parse_jidan_table(self):
+        html = '''<table><tbody><tr>
+        <th scope="row"><span class="topic-directory-name">Groq</span></th>
+        <td><p>每分钟 30 次、每天 1,000 次</p><p class="entry-note muted">需要 API Key</p></td>
+        <td><button data-copy-baseurl="https://api.groq.com/openai/v1/">x</button>
+        <a class="topic-directory-button" href="https://console.groq.com/keys">申请 Key</a></td>
+        </tr></tbody></table>'''
+        items = self.fs.parse_jidan_html(html)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["name"], "Groq")
+        self.assertEqual(items[0]["base_url"], "https://api.groq.com/openai/v1")
+        self.assertEqual(items[0]["signup"], "https://console.groq.com/keys")
+        self.assertIn("每分钟", items[0]["quota"])
+
+    def test_merge_entries_dedup(self):
+        a = [{"name": "硅基流动 SiliconFlow", "kind": "tier",
+              "base_url": "https://api.siliconflow.cn/v1", "models": ["x"], "_source": "A"}]
+        b = [{"name": "硅基流动实名认证送16元代金券", "kind": "points",
+              "base_url": "", "models": [], "_source": "B"}]
+        merged = self.fs._merge_entries(a + b)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["name"], "硅基流动 SiliconFlow")  # 优选含 base_url+models 那条
+        self.assertEqual(merged[0]["from_sources"], 2)
+        self.assertEqual(len(merged[0]["alternatives"]), 1)
 
 
 # ---------------------------------------------------------------- 免费判定 / 请求摘要

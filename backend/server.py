@@ -944,12 +944,17 @@ async def free_search(request: Request):
     existing = freecatalog.all_entries(st)
     client = await upstream.get_client()
     out = []
+    all_items = []
     for url in sources:
         res = await freesearch.fetch_source(client, url)
         if res["ok"]:
+            for it in res["items"]:
+                it["_source"] = url
             freesearch.annotate_duplicates(res["items"], existing)
+            all_items.extend(res["items"])
         out.append({"url": url, **res})
-    return {"sources": out}
+    merged = freesearch._merge_entries(all_items) if all_items else []
+    return {"sources": out, "merged": merged}
 
 
 @app.post("/admin/api/free/import")

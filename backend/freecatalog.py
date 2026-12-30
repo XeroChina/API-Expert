@@ -244,6 +244,7 @@ KIND_LABELS = {
     "tier": "免费层",
     "limited": "限时免费",
     "keyless": "免 Key 公益",
+    "points": "产品内积分",
 }
 
 

@@ -672,6 +672,80 @@ $("#pg-input").addEventListener("keydown", (e) => {
 
 /* ---------------- 免费资源在线检索 ---------------- */
 
+let searchTab = "merged";
+
+// 只保留导入所需字段，避免把 alternatives/_source 等内部字段序列化进 data-item
+function cleanSearchItem(it) {
+  return {
+    name: it.name, kind: it.kind, base_url: it.base_url || "",
+    models: it.models || [], needs_key: !!it.needs_key,
+    quota: it.quota, notes: it.notes, signup: it.signup, checked: it.checked,
+  };
+}
+
+function searchItemHTML(it, showAlts) {
+  const kindLabel = KIND_LABEL[it.kind] || it.kind;
+  const isPoints = it.kind === "points";
+  const addable = !isPoints && it.base_url;
+  const checked = (isPoints || it.existing) ? "" : "checked";
+  const existingTag = it.existing ? `<span class="tag kind-tag">已有：${esc(it.existing)}</span>` : "";
+  const addTag = addable ? '<span class="tag kind-keyless">可加渠道</span>' : "";
+  const fromN = it.from_sources ? ` · <span class="muted">${it.from_sources} 源</span>` : "";
+  const signup = it.signup ? `<a class="free-link" href="${esc(it.signup)}" target="_blank" rel="noopener">官网/入口 ↗</a>` : "";
+  const alts = (showAlts && it.alternatives && it.alternatives.length)
+    ? `<div class="search-alts">其他来源：${it.alternatives.map((a) => `${esc(a.name)}（${esc(a.quota || "-")}）`).join("；")}</div>` : "";
+  return `<label class="search-item">
+    <input type="checkbox" class="search-check" data-item='${esc(JSON.stringify(cleanSearchItem(it)))}' ${checked}>
+    <div class="min-w-0">
+      <b>${esc(it.name)}</b> <span class="tag kind-${it.kind}">${kindLabel}</span> ${existingTag} ${addTag}${fromN}
+      <div class="muted">🎁 ${esc(it.quota || "-")}${it.checked ? ` · ${esc(it.checked)}` : ""}</div>
+      ${signup}${alts}
+    </div>
+  </label>`;
+}
+
+function renderSearchMerged(r) {
+  const merged = r.merged || [];
+  const addable = merged.filter((it) => it.kind !== "points" && it.base_url).length;
+  $("#search-summary").textContent = merged.length
+    ? `去重后 ${merged.length} 条，其中可直接加渠道 ${addable} 条；产品内积分已排到末尾并默认不勾选。`
+    : "没有解析到任何条目";
+  $("#search-results").innerHTML = merged.map((it) => searchItemHTML(it, true)).join("") || '<div class="empty">没有解析到任何条目</div>';
+  $("#search-import").disabled = merged.length === 0;
+}
+
+function renderSearchAll(r) {
+  let html = "";
+  let total = 0, dup = 0;
+  for (const src of r.sources) {
+    html += `<div class="search-source">${src.ok ? "✅" : "❌"} ${esc(src.url)} ${src.ok ? `（解析出 ${src.items.length} 条）` : `— ${esc(src.error || "")}`}</div>`;
+    if (!src.ok) continue;
+    for (const it of src.items) {
+      total++;
+      if (it.existing) dup++;
+      html += searchItemHTML(it, false);
+    }
+  }
+  $("#search-summary").textContent = total ? `共 ${total} 条：新条目 ${total - dup}（已默认勾选，可取消），疑似已有 ${dup} 条与积分类（默认未勾选）。` : "没有解析到任何条目";
+  $("#search-results").innerHTML = html || '<div class="empty">没有解析到任何条目</div>';
+  $("#search-import").disabled = total === 0;
+}
+
+function renderSearchResults() {
+  const r = window._searchResult;
+  if (!r) return;
+  if (searchTab === "merged") renderSearchMerged(r);
+  else renderSearchAll(r);
+  $$("#search-tabs .search-tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === searchTab));
+}
+
+$("#search-tabs").addEventListener("click", (e) => {
+  const b = e.target.closest(".search-tab");
+  if (!b) return;
+  searchTab = b.dataset.tab;
+  renderSearchResults();
+});
+
 $("#btn-free-search").addEventListener("click", async () => {
   $("#modal-free-search").classList.remove("hidden");
   $("#search-progress").textContent = "正在抓取源页面，最多约 30 秒…";
@@ -679,37 +753,15 @@ $("#btn-free-search").addEventListener("click", async () => {
   $("#search-summary").textContent = "";
   const btn = $("#search-import");
   btn.disabled = true;
+  searchTab = "merged";
   try {
     const r = await api("/free/search", { method: "POST" });
-    let html = "";
-    let total = 0, dup = 0;
-    for (const src of r.sources) {
-      html += `<div class="search-source">${src.ok ? "✅" : "❌"} ${esc(src.url)} ${src.ok ? `（解析出 ${src.items.length} 条）` : `— ${esc(src.error || "")}`}</div>`;
-      if (!src.ok) continue;
-      for (const it of src.items) {
-        total++;
-        if (it.existing) dup++;
-        // 默认只勾选：新条目 且 非"产品内积分"类（重复条目与积分类需要手动勾）
-        const checked = (it.kind === "points" || it.existing) ? "" : "checked";
-        const existingTag = it.existing ? `<span class="tag kind-tag">已有：${esc(it.existing)}</span>` : "";
-        const kindLabel = KIND_LABEL[it.kind] || it.kind;
-        html += `<label class="search-item">
-          <input type="checkbox" class="search-check" data-item='${esc(JSON.stringify(it))}' ${checked}>
-          <div class="min-w-0">
-            <b>${esc(it.name)}</b> <span class="tag kind-${it.kind}">${kindLabel}</span> ${existingTag}
-            <div class="muted">🎁 ${esc(it.quota || "-")}${it.checked ? ` · ${esc(it.checked)}` : ""}</div>
-            ${it.signup ? `<a class="free-link" href="${esc(it.signup)}" target="_blank" rel="noopener">官网/入口 ↗</a>` : ""}
-          </div>
-        </label>`;
-      }
-    }
-    $("#search-results").innerHTML = html || '<div class="empty">没有解析到任何条目</div>';
-    $("#search-summary").textContent = total ? `共 ${total} 条：新条目 ${total - dup}（已默认勾选，可取消），疑似已有 ${dup} 条与积分类（默认未勾选）。` : "";
-    btn.disabled = total === 0;
+    window._searchResult = r;
+    renderSearchResults();
   } catch (e) {
     $("#search-progress").textContent = "检索失败：" + e.message;
+    btn.disabled = true;
   } finally {
-    btn.disabled = false;
     $("#search-progress").textContent = "";
   }
 });
@@ -1033,7 +1085,7 @@ function freeResultHTML(r) {
   return `<div class="free-result status-err">❌ 失败 · ${esc(when)}<span class="dim"> ${esc(r.detail || "")}</span></div>`;
 }
 
-const KIND_LABEL = { tier: "免费层", limited: "限时免费", keyless: "免 Key 公益" };
+const KIND_LABEL = { tier: "免费层", limited: "限时免费", keyless: "免 Key 公益", points: "产品内积分" };
 
 async function loadFree() {
   FREE = await api("/free/list");

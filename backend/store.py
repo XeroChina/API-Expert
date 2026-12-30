@@ -122,7 +122,7 @@ DEFAULT_SETTINGS = {
     "cooldown_seconds": 60,
     "autostart": False,
     "tray_on_close": False,  # 关闭主窗口时驻留托盘（默认直接退出）
-    "free_sources": ["https://aihot.news/free-tokens"],  # 免费资源检索源
+    "free_sources": ["https://aihot.news/free-tokens", "https://jidan.si/deals/free-api"],  # 免费资源检索源
     "onboarded": False,  # 是否已完成首次引导向导
 }
 
