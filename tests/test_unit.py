@@ -1223,5 +1223,63 @@ class TestQuotaModel(unittest.TestCase):
         self.assertTrue(st["stale"])  # last_updated=0 → 过期
 
 
+class LauncherPathTests(unittest.TestCase):
+    """launcher._find_main_exe 需匹配构建产物真实布局（onedir 在 Program/ZhuanJia/ 下）。"""
+
+    def _touch(self, *parts):
+        p = os.path.join(self.tmp, *parts)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(b"stub")
+        return p
+
+    def setUp(self):
+        import tempfile
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = self._td.name
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_standard_onedir_layout(self):
+        import launcher
+        exe = self._touch("Program", "ZhuanJia", "ZhuanJia.exe")
+        self.assertEqual(os.path.normcase(launcher._find_main_exe(self.tmp)), os.path.normcase(exe))
+
+    def test_legacy_flat_paths(self):
+        import launcher
+        exe = self._touch("Program", "ZhuanJia.exe")
+        self.assertEqual(os.path.normcase(launcher._find_main_exe(self.tmp)), os.path.normcase(exe))
+        os.remove(exe)
+        exe2 = self._touch("ZhuanJia.exe")
+        self.assertEqual(os.path.normcase(launcher._find_main_exe(self.tmp)), os.path.normcase(exe2))
+
+    def test_missing_returns_none(self):
+        import launcher
+        self.assertIsNone(launcher._find_main_exe(self.tmp))
+
+    def test_error_box_uses_user32_and_never_raises(self):
+        import types
+        import launcher
+        calls = []
+        fake = types.SimpleNamespace(windll=types.SimpleNamespace(
+            user32=types.SimpleNamespace(MessageBoxW=lambda *a: calls.append(a) or 1)))
+        old = sys.modules.get("ctypes")
+        sys.modules["ctypes"] = fake
+        try:
+            if sys.platform == "win32":
+                launcher._error_box("单元测试文本", "标题")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][1], "单元测试文本")
+            # ctypes 损坏时也不能抛异常
+            sys.modules["ctypes"] = object()
+            launcher._error_box("再测一次")
+        finally:
+            if old is not None:
+                sys.modules["ctypes"] = old
+            else:
+                sys.modules.pop("ctypes", None)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
