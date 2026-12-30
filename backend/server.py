@@ -192,6 +192,13 @@ def _summarize_request(payload: dict) -> str:
     return f"{len(msgs)} 条消息 · 最后: {last_user[:150]}"
 
 
+def _emb_summary(payload: dict) -> str:
+    """embeddings 日志详情用：输入条数摘要。"""
+    inp = payload.get("input")
+    n = len(inp) if isinstance(inp, list) else 1
+    return f"embeddings 输入 {n} 条"
+
+
 # ---- Key 池轮换 ----
 _key_cursor: dict[str, int] = {}  # channel_id -> 上次成功 Key 的下标
 
@@ -361,6 +368,7 @@ async def embeddings(request: Request):
     candidates = candidates_for(model)
     if not candidates:
         return _err_response(f"模型「{model}」没有可路由的渠道", 404)
+    t0 = time.time()
     errors = []
     for channel, target_model in candidates:
         body = dict(payload)
@@ -372,10 +380,17 @@ async def embeddings(request: Request):
             errors.append(str(e))
             continue
         breaker.record_success(channel["id"])
+        latency_ms = int((time.time() - t0) * 1000)
+        usage = _extract_usage(data)
         store_mod.get_store().log_request(channel_id=channel["id"], channel_name=channel["name"],
                                           model=model, status="success", status_code=200,
-                                          latency_ms=0, client_ip=request.client.host if request.client else "")
-        return JSONResponse(data, headers={"X-Route-Channel": _channel_header(channel["name"])})
+                                          latency_ms=latency_ms, client_ip=request.client.host if request.client else "",
+                                          req_summary=_emb_summary(payload), **usage)
+        return JSONResponse(data, headers={"X-Route-Channel": _channel_header(channel["name"]),
+                                           "X-Route-Latency": str(latency_ms)})
+    store_mod.get_store().log_request(channel_id=None, channel_name="(全部候选失败)", model=model, status="error",
+                                      latency_ms=int((time.time() - t0) * 1000), error="; ".join(errors)[:1000],
+                                      client_ip=request.client.host if request.client else "")
     return _err_response("所有候选渠道均失败：" + "; ".join(errors))
 
 
@@ -1141,6 +1156,18 @@ async def restore_config(request: Request):
         return JSONResponse({"detail": "备份文件格式不正确"}, status_code=400)
     import copy
     src = copy.deepcopy(cfg)
+    # 防呆：脱敏备份（渠道 Key 为 ***）拦下，避免把真实 Key 覆盖成占位符
+    from . import crypto
+    for c in src.get("channels", []):
+        if not isinstance(c, dict):
+            continue
+        if c.get("api_key") == "***" or "***" in (c.get("api_keys") or []):
+            return JSONResponse(
+                {"detail": "备份已脱敏（渠道 Key 为 ***），无法恢复密钥。请重新导出「包含密钥」的完整备份后再恢复。"},
+                status_code=400)
+    # 立即重加密：非脱敏备份中的明文 Key 统一走 DPAPI 加密，恢复后不留明文窗口
+    if isinstance(src.get("channels"), list):
+        src["channels"] = [_channel_sanitize(c) if isinstance(c, dict) else c for c in src["channels"]]
     for section in ("channels", "aliases", "api_keys", "free_custom"):
         if isinstance(src.get(section), list):
             st.config[section] = src[section]

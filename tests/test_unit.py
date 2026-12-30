@@ -428,6 +428,25 @@ class TestChannelReorder(unittest.TestCase):
         self.assertEqual(r.status_code, 409)
 
 
+# ---------------------------------------------------------------- 恢复防呆
+
+class TestRestoreGuard(unittest.TestCase):
+    def setUp(self):
+        cfg = make_cfg(settings_over={"admin_password": ""})
+        self.patches = inject(cfg)
+        from fastapi.testclient import TestClient
+        from backend import server
+        self.client = TestClient(server.app)
+
+    def tearDown(self):
+        self.client.close()
+        release(self.patches)
+
+    def test_restore_rejects_sanitized_keys(self):
+        r = self.client.post("/admin/api/restore", json={"channels": [ch("a", key="***")]})
+        self.assertEqual(r.status_code, 400)
+
+
 # ---------------------------------------------------------------- 免费判定 / 请求摘要
 
 class TestIsFreeEntry(unittest.TestCase):
@@ -491,6 +510,21 @@ class TestStore(unittest.TestCase):
     def test_today_stats(self):
         s = self.sm.get_store().today_stats()
         self.assertIn("total", s)
+
+    def test_timeseries_local_hour_alignment(self):
+        import time
+        ts = self.sm.get_store().timeseries(24)
+        self.assertEqual(len(ts), 24)
+        for p in ts:
+            lt = time.localtime(p["ts"])
+            self.assertEqual(lt.tm_min, 0, "小时桶未对齐本地整点")
+            self.assertEqual(lt.tm_sec, 0)
+
+    def test_local_midnight_is_local_zero(self):
+        import time
+        m = self.sm._local_midnight_epoch()
+        lt = time.localtime(m)
+        self.assertEqual((lt.tm_hour, lt.tm_min, lt.tm_sec), (0, 0, 0))
 
 
 class TestCrypto(unittest.TestCase):

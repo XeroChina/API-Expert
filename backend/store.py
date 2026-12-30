@@ -145,6 +145,18 @@ def _default_config() -> dict:
     }
 
 
+def _local_offset_sec() -> int:
+    """本地时区相对 UTC 的偏移秒数（东为正，含夏令时）。北京=+28800。"""
+    lt = time.localtime()
+    return -(time.altzone if lt.tm_isdst else time.timezone)
+
+
+def _local_midnight_epoch() -> float:
+    """今日本地零点对应的 epoch 秒（用于「今日」统计，避免按 UTC 零点在 08:00 跳变）。"""
+    now = time.time()  # 单次取值，避免两次 time.time() 带来的亚秒误差越过零点
+    return now - ((now + _local_offset_sec()) % 86400)
+
+
 class Store:
     def __init__(self):
         self.config_path = config_path()
@@ -227,7 +239,10 @@ class Store:
     # ---- SQLite 日志 ----
     def _init_db(self):
         self.db_path = os.path.join(data_dir(), "logs.db")
-        con = sqlite3.connect(self.db_path)
+        con = sqlite3.connect(self.db_path, timeout=5)
+        con.execute("PRAGMA journal_mode=WAL")  # 写不阻塞读，抗并发
+        con.execute("PRAGMA busy_timeout=5000")
+        con.execute("PRAGMA synchronous=NORMAL")
         con.execute(
             """CREATE TABLE IF NOT EXISTS requests(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -255,40 +270,44 @@ class Store:
 
     def log_request(self, **kw):
         try:
-            con = sqlite3.connect(self.db_path, timeout=5)
-            con.execute(
-                """INSERT INTO requests(ts, channel_id, channel_name, model, alias, status,
-                   status_code, latency_ms, stream, prompt_tokens, completion_tokens,
-                   total_tokens, error, client_ip, req_summary, route_note)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    time.time(),
-                    kw.get("channel_id"),
-                    kw.get("channel_name"),
-                    kw.get("model"),
-                    kw.get("alias"),
-                    kw.get("status", "success"),
-                    kw.get("status_code"),
-                    kw.get("latency_ms", 0),
-                    1 if kw.get("stream") else 0,
-                    kw.get("prompt_tokens", 0),
-                    kw.get("completion_tokens", 0),
-                    kw.get("total_tokens", 0),
-                    kw.get("error"),
-                    kw.get("client_ip"),
-                    kw.get("req_summary"),
-                    kw.get("route_note"),
-                ),
-            )
-            con.commit()
-            con.close()
-        except sqlite3.Error:
-            pass  # 日志失败不影响主流程
+            with LOCK:  # 串行化写，避免并发 "database is locked" 导致丢日志
+                con = sqlite3.connect(self.db_path, timeout=5)
+                try:
+                    con.execute(
+                        """INSERT INTO requests(ts, channel_id, channel_name, model, alias, status,
+                           status_code, latency_ms, stream, prompt_tokens, completion_tokens,
+                           total_tokens, error, client_ip, req_summary, route_note)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            time.time(),
+                            kw.get("channel_id"),
+                            kw.get("channel_name"),
+                            kw.get("model"),
+                            kw.get("alias"),
+                            kw.get("status", "success"),
+                            kw.get("status_code"),
+                            kw.get("latency_ms", 0),
+                            1 if kw.get("stream") else 0,
+                            kw.get("prompt_tokens", 0),
+                            kw.get("completion_tokens", 0),
+                            kw.get("total_tokens", 0),
+                            kw.get("error"),
+                            kw.get("client_ip"),
+                            kw.get("req_summary"),
+                            kw.get("route_note"),
+                        ),
+                    )
+                    con.commit()
+                finally:
+                    con.close()
+        except sqlite3.Error as e:
+            # 日志失败不阻断主流程，但落到 stderr 便于排查（不再静默吞）
+            print(f"[ZhuanJia] 请求日志写库失败: {e}", file=sys.stderr)
 
     def today_stats(self):
         """主窗口微缩仪表用：今日请求数/成功率/启用渠道数/熔断数由调用方补充。"""
         con = sqlite3.connect(self.db_path, timeout=5)
-        start = time.time() - (time.time() % 86400)  # UTC 当日零点近似
+        start = _local_midnight_epoch()  # 本地当日零点，避免按 UTC 在 08:00 跳变
         cur = con.execute(
             """SELECT COUNT(*), COALESCE(SUM(CASE WHEN status='success' THEN 1 ELSE 0 END),0)
                FROM requests WHERE ts >= ?""",
@@ -377,9 +396,10 @@ class Store:
             (since,),
         ).fetchall()
         con.close()
-        buckets = {r[0]: (r[1] or 0, r[2] or 0) for r in rows}
+        offset = _local_offset_sec()  # 小时桶对齐本地时区，横轴不再有 8h 偏移
+        buckets = {r[0] + offset: (r[1] or 0, r[2] or 0) for r in rows}
         out = []
-        now_h = int(time.time() // 3600) * 3600
+        now_h = int((time.time() + offset) // 3600) * 3600 - offset
         for i in range(hours - 1, -1, -1):
             h = now_h - i * 3600
             ok, err = buckets.get(h, (0, 0))
