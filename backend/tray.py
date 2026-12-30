@@ -61,12 +61,13 @@ def _icon_image():
 
 
 class TrayApp:
-    """驻留托盘时的图标。菜单：显示主窗口 / 打开管理面板 / 退出。"""
+    """驻留托盘时的图标。菜单：显示主窗口 / 最小化到托盘 / 打开管理面板 / 退出。"""
 
-    def __init__(self, port: int, on_show=None, on_quit=None):
+    def __init__(self, port: int, on_show=None, on_quit=None, on_hide=None):
         self.port = port
         self.on_show = on_show
         self.on_quit = on_quit
+        self.on_hide = on_hide
         self.icon = None
         self._ready = threading.Event()
 
@@ -82,6 +83,7 @@ class TrayApp:
                 title=f"{APP_NAME} · 端口 {self.port}",
                 menu=pystray.Menu(
                     pystray.MenuItem("显示主窗口", self._show, default=True),
+                    pystray.MenuItem("最小化到托盘", self._hide),
                     pystray.MenuItem("打开管理面板", self._open_dashboard),
                     pystray.MenuItem("退出（停止服务）", self._quit),
                 ),
@@ -95,6 +97,10 @@ class TrayApp:
     def _show(self, *a):
         if self.on_show:
             self.on_show()
+
+    def _hide(self, *a):
+        if self.on_hide:
+            self.on_hide()
 
     def _open_dashboard(self, *a):
         webbrowser.open(f"http://127.0.0.1:{self.port}/admin")

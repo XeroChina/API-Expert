@@ -1603,6 +1603,35 @@ class LauncherPathTests(unittest.TestCase):
                 sys.modules.pop("ctypes", None)
 
 
+class SingleInstanceTests(unittest.TestCase):
+    """D1：Windows 命名互斥体单实例锁（同数据目录第二次返回 False；不同目录互不影响）。"""
+
+    @unittest.skipUnless(sys.platform == "win32", "仅 Windows 命名互斥体")
+    def test_second_instance_detected(self):
+        import ctypes
+        import uuid
+        from backend.main import acquire_single_instance
+        d1 = os.path.join(tempfile.gettempdir(), "zj_mutex_test_" + uuid.uuid4().hex)
+        d2 = d1 + "_other"
+        ok1, h1 = acquire_single_instance(d1)
+        try:
+            self.assertTrue(ok1)
+            ok2, _h2 = acquire_single_instance(d1)
+            self.assertFalse(ok2)
+            ok3, h3 = acquire_single_instance(d2)
+            self.assertTrue(ok3)
+            if h3:
+                ctypes.windll.kernel32.CloseHandle(h3)
+        finally:
+            if h1:
+                ctypes.windll.kernel32.CloseHandle(h1)
+        # 释放后应能再次获取
+        ok4, h4 = acquire_single_instance(d1)
+        self.assertTrue(ok4)
+        if h4:
+            ctypes.windll.kernel32.CloseHandle(h4)
+
+
 class WindowGeometryTests(unittest.TestCase):
     """主窗口几何解析/夹取（纯函数，不依赖真实 GUI）。"""
 

@@ -413,8 +413,7 @@ class MainWindow:
     def _start_bg(self):
         try:
             self.runner.start()
-            if self.runner.running:
-                self._notify_tray("API砖家已启动", f"管理面板: http://127.0.0.1:{self.port}/admin")
+            # D4：启动通知只在驻留托盘时提示一次（见 withdraw_to_tray），这里不再每次启动都弹
         except Exception as e:
             self._bg_error = f"{type(e).__name__}: {e}"
 
@@ -480,7 +479,8 @@ class MainWindow:
 
     def withdraw_to_tray(self):
         if self.tray is None:
-            self.tray = TrayApp(self.port, on_show=self._restore, on_quit=self.quit_all)
+            self.tray = TrayApp(self.port, on_show=self._restore, on_quit=self.quit_all,
+                                on_hide=self.withdraw_to_tray)
             self.tray.start()
             # 仅驻留托盘时提示一次，避免每次启动都弹通知
             try:

@@ -9,6 +9,7 @@
 import argparse
 import logging
 import logging.handlers
+import os
 import socket
 import sys
 import threading
@@ -35,6 +36,32 @@ def port_in_use(host: str, port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(0.5)
         return s.connect_ex((host or "127.0.0.1", port)) == 0
+
+
+def acquire_single_instance(data_dir: str):
+    """D1：Windows 命名互斥体单实例锁（按数据目录区分，不同目录可各跑一个实例）。
+    返回 (是否拿到锁, 句柄)。非 Windows 或创建失败时返回 (True, None) —— 失败忽略，不阻塞启动；
+    已存在同名互斥体（返回码 ERROR_ALREADY_EXISTS=183）说明已有实例在运行 → (False, None)。"""
+    if sys.platform != "win32":
+        return True, None
+    try:
+        import ctypes
+        import hashlib
+        name = "Local\\ZhuanJia_" + hashlib.sha1(os.path.abspath(data_dir).lower().encode("utf-8")).hexdigest()[:12]
+        kernel32 = ctypes.windll.kernel32
+        kernel32.SetLastError(0)
+        handle = kernel32.CreateMutexW(None, False, name)
+        if not handle:
+            return True, None  # 无法创建互斥体：忽略单实例检查，正常启动
+        if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            try:
+                kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+            return False, None
+        return True, handle  # 句柄保持到进程退出，由系统回收
+    except Exception:
+        return True, None
 
 
 class ServerRunner:
@@ -100,6 +127,20 @@ def main():
     except (TypeError, ValueError):
         port = 20128  # settings 已被 store.sanitize_settings 兜底；此处再防御一次
     log = logging.getLogger("zhuanjia")
+
+    # D1：单实例互斥 —— 第二次双击启动不再弹第二个窗口，而是打开已运行实例的管理面板
+    _inst_ok, _inst_handle = acquire_single_instance(store_mod.data_dir())
+    if not _inst_ok:
+        if args.headless:
+            log.error("已有实例在运行（端口 %s:%s），本次启动取消。", host, port)
+            sys.exit(2)
+        try:
+            import webbrowser
+            webbrowser.open(f"http://127.0.0.1:{port}/admin")
+        except Exception:
+            pass
+        log.info("已有实例在运行，已打开管理面板 http://127.0.0.1:%s/admin", port)
+        return
 
     if args.headless:
         runner = ServerRunner(host, port)

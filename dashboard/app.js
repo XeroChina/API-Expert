@@ -125,9 +125,18 @@ function showLogin() {
 
 /* ---------------- 视图切换 ---------------- */
 
+function initialView() {
+  try {
+    const v = localStorage.getItem("zj_last_view");
+    if (v && v !== "login" && document.querySelector(`.view[data-view="${v}"]`)) return v;
+  } catch (e) { /* 忽略 */ }
+  return "dashboard";
+}
+
 function switchView(name) {
   $$("nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === name));
   $$(".view").forEach((v) => v.classList.toggle("hidden", v.dataset.view !== name));
+  try { localStorage.setItem("zj_last_view", name); } catch (e) { /* 忽略 */ }
   if (typeof applyVisibleTableWidths === "function") applyVisibleTableWidths();
   if (name === "dashboard") loadOverview();
   if (name === "channels") loadChannels();
@@ -492,6 +501,11 @@ $("#ch-test-before-save").addEventListener("click", async () => {
 });
 
 $("#ch-save").addEventListener("click", async () => {
+  const saveBtn = $("#ch-save");
+  if (saveBtn.disabled) return;
+  saveBtn.disabled = true;
+  const oldText = saveBtn.textContent;
+  saveBtn.textContent = "保存中…";
   const body = {
     preset: $("#ch-preset").value,
     name: $("#ch-name").value,
@@ -517,6 +531,7 @@ $("#ch-save").addEventListener("click", async () => {
     $("#modal-channel").classList.add("hidden");
     toast("渠道已保存"); loadChannels();
   } catch (e) { toast(e.message, "err"); }
+  finally { saveBtn.disabled = false; saveBtn.textContent = oldText; }
 });
 
 /* ---------------- 路由规则 ---------------- */
@@ -668,6 +683,18 @@ $("#btn-clear-logs").addEventListener("click", async () => {
   if (!confirm("确定清空全部请求日志？")) return;
   await api("/logs/clear", { method: "POST" }); toast("日志已清空"); loadLogs();
 });
+// D3：日志筛选下拉即时查询；关键词/模型输入 350ms 防抖自动查询（输入法组合态不误触发）
+for (const id of ["#log-status", "#log-channel"]) {
+  $(id)?.addEventListener("change", () => { logPage = 0; loadLogs().catch(() => {}); });
+}
+let _logDebounceTimer = null;
+for (const id of ["#log-q", "#log-model"]) {
+  $(id)?.addEventListener("input", (e) => {
+    if (e.isComposing) return;
+    clearTimeout(_logDebounceTimer);
+    _logDebounceTimer = setTimeout(() => { logPage = 0; loadLogs().catch(() => {}); }, 350);
+  });
+}
 
 async function fillChannelFilter() {
   if (!CHANNELS.length) CHANNELS = await api("/channels");
@@ -1724,6 +1751,10 @@ $("#btn-backup-import").addEventListener("change", async (e) => {
 });
 
 $("#btn-save-settings").addEventListener("click", async () => {
+  const btn = $("#btn-save-settings");
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = "保存中…";
   const body = {
     port: +$("#set-port").value,
     host: $("#set-host").value,
@@ -1739,7 +1770,18 @@ $("#btn-save-settings").addEventListener("click", async () => {
   };
   const pwd = $("#set-adminpwd").value;
   if (pwd) body.admin_password = pwd;
-  const r = await api("/settings", { method: "PUT", body });
+  let r = null;
+  try {
+    r = await api("/settings", { method: "PUT", body });
+  } catch (e) {
+    $("#settings-msg").textContent = "保存失败：" + e.message;
+    toast("保存失败：" + e.message, "err");
+    btn.disabled = false;
+    btn.textContent = "保存设置";
+    return;
+  }
+  btn.disabled = false;
+  btn.textContent = "保存设置";
   $("#settings-msg").textContent = "已保存" + (r.restart_required ? " · 端口/地址修改需重启程序生效" : "");
   toast("设置已保存");
   setTimeout(() => ($("#settings-msg").textContent = ""), 4000);
@@ -1924,7 +1966,7 @@ async function boot() {
   fillPresetSelect();
   fillChannelFilter();
   $("#gw-url").textContent = location.origin + "/v1";
-  switchView("dashboard");
+  switchView(initialView());
   setInterval(() => {
     if ($(".view:not(.hidden)")?.dataset.view === "dashboard") loadOverview();
   }, 30000);
@@ -1946,7 +1988,7 @@ initResizableTables();
     fillPresetSelect();
     fillChannelFilter();
     $("#gw-url").textContent = location.origin + "/v1";
-    switchView("dashboard");
+    switchView(initialView());
     api("/free/list").then((l) => { FREE_CATALOG_CACHE = l; }).catch(() => {});
     maybeShowWizard();
     setInterval(() => {
