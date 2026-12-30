@@ -401,6 +401,33 @@ class TestFreesearch(unittest.TestCase):
         self.assertEqual(len(merged[0]["alternatives"]), 1)
 
 
+# ---------------------------------------------------------------- 渠道重排
+
+class TestChannelReorder(unittest.TestCase):
+    def setUp(self):
+        cfg = make_cfg(settings_over={"admin_password": ""})
+        cfg["channels"] = [ch("a", priority=100), ch("b", priority=100), ch("c", priority=100)]
+        self.cfg = cfg
+        self.patches = inject(cfg)
+        from fastapi.testclient import TestClient
+        from backend import server
+        self.client = TestClient(server.app)
+
+    def tearDown(self):
+        self.client.close()
+        release(self.patches)
+
+    def test_reorder_rewrites_priority_monotonic(self):
+        r = self.client.post("/admin/api/channels/reorder", json={"ordered_ids": ["c", "a", "b"]})
+        self.assertEqual(r.status_code, 200)
+        pri = {c["id"]: c["priority"] for c in self.cfg["channels"]}
+        self.assertEqual(pri, {"c": 1, "a": 2, "b": 3})
+
+    def test_reorder_conflict_returns_409(self):
+        r = self.client.post("/admin/api/channels/reorder", json={"ordered_ids": ["c", "a"]})  # 缺 b
+        self.assertEqual(r.status_code, 409)
+
+
 # ---------------------------------------------------------------- 免费判定 / 请求摘要
 
 class TestIsFreeEntry(unittest.TestCase):

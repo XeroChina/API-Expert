@@ -198,33 +198,185 @@ async function loadRecentLogs() {
 
 /* ---------------- 渠道管理 ---------------- */
 
+let chSort = { key: "priority", dir: 1 };
+let chFilter = { q: "", status: "" };
+
 async function loadChannels() {
   CHANNELS = await api("/channels");
-  const tb = $("#channel-table tbody");
-  $("#channel-empty").classList.toggle("hidden", CHANNELS.length > 0);
-  tb.innerHTML = CHANNELS.map((c) => {
-    const online = c.enabled ? '<span class="status-ok">运行</span>' : '<span class="dim">已停用</span>';
-    const cooling = c.breaker && c.breaker.open_until > Date.now() / 1000
-      ? `<span class="status-err">熔断中 ${Math.ceil(c.breaker.open_until - Date.now() / 1000)}s</span>` : "";
-    const keyInfo = (c.key_count || 0) > 1 ? `<span class="tag kind-tag">${c.key_count} 把 Key</span>` : "";
-    return `<tr>
-      <td><input type="checkbox" ${c.enabled ? "checked" : ""} onchange="toggleChannel('${c.id}')"></td>
-      <td><b>${esc(c.name)}</b>${c.note ? `<div class="dim">${esc(c.note)}</div>` : ""}</td>
-      <td class="dim">${esc(c.base_url)}</td>
-      <td>${c.models.map((m) => `<span class="tag">${esc(m)}</span>`).join("")}</td>
-      <td>${c.priority}</td>
-      <td>${c.weight}</td>
-      <td>${online} ${cooling} ${keyInfo}</td>
-      <td>
-        <button class="btn small" onclick="testChannel('${c.id}')">测试</button>
-        <button class="btn small" onclick="balanceChannel('${c.id}')">余额</button>
-        <button class="btn small" onclick="fetchChannelModels('${c.id}')">拉模型</button>
-        <button class="btn small" onclick="editChannel('${c.id}')">编辑</button>
-        <button class="btn small danger" onclick="delChannel('${c.id}')">删除</button>
-      </td>
-    </tr>`;
-  }).join("");
+  renderChannels();
 }
+
+function chSortedList() {
+  const q = chFilter.q.toLowerCase().trim();
+  const list = CHANNELS.filter((c) => {
+    if (chFilter.status === "on" && !c.enabled) return false;
+    if (chFilter.status === "off" && c.enabled) return false;
+    if (q && !((c.name || "").toLowerCase().includes(q) || (c.base_url || "").toLowerCase().includes(q))) return false;
+    return true;
+  });
+  const { key, dir } = chSort;
+  list.sort((a, b) => {
+    let x = a[key], y = b[key];
+    if (key === "name") { x = (a.name || "").toLowerCase(); y = (b.name || "").toLowerCase(); }
+    if (x < y) return -dir;
+    if (x > y) return dir;
+    return 0;
+  });
+  return list;
+}
+
+function editableCell(id, field, val) {
+  return `<span class="editable" ondblclick="editCell(this, '${id}', '${field}')" title="双击修改">${esc(val)}</span>`;
+}
+
+function chRowHTML(c) {
+  const reorder = chSort.key === "priority";
+  const online = c.enabled ? '<span class="status-ok">运行</span>' : '<span class="dim">已停用</span>';
+  const cooling = c.breaker && c.breaker.open_until > Date.now() / 1000
+    ? `<span class="status-err">熔断中 ${Math.ceil(c.breaker.open_until - Date.now() / 1000)}s</span>` : "";
+  const keyInfo = (c.key_count || 0) > 1 ? `<span class="tag kind-tag">${c.key_count} 把 Key</span>` : "";
+  const moveBtns = reorder
+    ? `<button class="btn icon" onclick="moveChannel('${c.id}', -1)" title="上移">↑</button>
+       <button class="btn icon" onclick="moveChannel('${c.id}', 1)" title="下移">↓</button>`
+    : "";
+  return `<tr draggable="${reorder}" data-cid="${c.id}">
+    <td><input type="checkbox" ${c.enabled ? "checked" : ""} onchange="toggleChannel('${c.id}')"></td>
+    <td><b>${esc(c.name)}</b>${c.note ? `<div class="dim">${esc(c.note)}</div>` : ""}</td>
+    <td class="dim">${esc(c.base_url)}</td>
+    <td>${c.models.map((m) => `<span class="tag">${esc(m)}</span>`).join("")}</td>
+    <td>${editableCell(c.id, "priority", c.priority)}</td>
+    <td>${editableCell(c.id, "weight", c.weight)}</td>
+    <td>${online} ${cooling} ${keyInfo}</td>
+    <td class="ops-cell">
+      ${moveBtns}
+      <div class="ops-menu">
+        <button class="btn small" onclick="toggleOpsMenu(event, '${c.id}')">⋯</button>
+        <div class="ops-drop hidden" id="ops-${c.id}">
+          <button onclick="testChannel('${c.id}')">🧪 测试</button>
+          <button onclick="balanceChannel('${c.id}')">💰 余额</button>
+          <button onclick="fetchChannelModels('${c.id}')">📥 拉模型</button>
+          <button onclick="editChannel('${c.id}')">✏️ 编辑</button>
+          <button class="danger" onclick="delChannel('${c.id}')">🗑 删除</button>
+        </div>
+      </div>
+    </td>
+  </tr>`;
+}
+
+function renderChannels() {
+  const list = chSortedList();
+  $("#channel-empty").classList.toggle("hidden", CHANNELS.length > 0);
+  $("#ch-count").textContent = CHANNELS.length ? `共 ${CHANNELS.length} 个渠道（筛选后 ${list.length}）` : "";
+  $("#channel-table tbody").innerHTML = list.map(chRowHTML).join("");
+  $$("#channel-table thead th[data-sort]").forEach((th) => {
+    const on = th.dataset.sort === chSort.key;
+    th.classList.toggle("sorted", on);
+    const arrow = th.querySelector(".sort-arrow");
+    if (arrow) arrow.textContent = on ? (chSort.dir > 0 ? "▲" : "▼") : "";
+  });
+}
+
+window.editCell = (el, id, field) => {
+  const input = document.createElement("input");
+  input.type = "number";
+  input.value = el.textContent.trim();
+  input.className = "cell-input";
+  el.replaceWith(input);
+  input.focus();
+  input.select();
+  let done = false;
+  const commit = async () => {
+    if (done) return;
+    done = true;
+    const v = parseInt(input.value, 10);
+    if (isNaN(v)) return loadChannels();
+    try {
+      await api(`/channels/${id}`, { method: "PUT", body: { [field]: v } });
+      toast(field === "weight" ? "权重已更新" : "优先级已更新");
+      loadChannels();
+    } catch (e) {
+      toast("保存失败：" + e.message, "err");
+      loadChannels();
+    }
+  };
+  input.addEventListener("blur", commit);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); input.blur(); }
+    else if (e.key === "Escape") { done = true; loadChannels(); }
+  });
+};
+
+function priorityOrder() {
+  return [...CHANNELS].sort((a, b) => (a.priority - b.priority) || (a.name || "").localeCompare(b.name || "")).map((c) => c.id);
+}
+
+async function reorderChannels(orderedIds) {
+  try {
+    await api("/channels/reorder", { method: "POST", body: { ordered_ids: orderedIds } });
+    chSort = { key: "priority", dir: 1 };
+    loadChannels();
+  } catch (e) {
+    toast("排序失败：" + e.message, "err");
+    loadChannels();
+  }
+}
+
+window.moveChannel = (id, dir) => {
+  const order = priorityOrder();
+  const i = order.indexOf(id);
+  const j = i + dir;
+  if (i < 0 || j < 0 || j >= order.length) return;
+  [order[i], order[j]] = [order[j], order[i]];
+  reorderChannels(order);
+};
+
+window.toggleOpsMenu = (ev, id) => {
+  ev.stopPropagation();
+  const target = $("#ops-" + id);
+  const wasHidden = target.classList.contains("hidden");
+  $$(".ops-drop").forEach((d) => d.classList.add("hidden"));
+  if (wasHidden) target.classList.remove("hidden");
+};
+
+document.addEventListener("click", () => $$(".ops-drop").forEach((d) => d.classList.add("hidden")));
+
+// 排序 / 筛选 / 拖拽（一次性绑定）
+$$("#channel-table thead th[data-sort]").forEach((th) => {
+  th.addEventListener("click", () => {
+    const key = th.dataset.sort;
+    if (chSort.key === key) chSort.dir = -chSort.dir;
+    else chSort = { key, dir: 1 };
+    renderChannels();
+  });
+});
+$("#ch-filter").addEventListener("input", (e) => { chFilter.q = e.target.value; renderChannels(); });
+$("#ch-status-filter").addEventListener("change", (e) => { chFilter.status = e.target.value; renderChannels(); });
+
+let dragId = null;
+$("#channel-table tbody").addEventListener("dragstart", (e) => {
+  const tr = e.target.closest("tr[data-cid]");
+  if (!tr || chSort.key !== "priority") return;
+  dragId = tr.dataset.cid;
+  tr.classList.add("dragging");
+});
+$("#channel-table tbody").addEventListener("dragend", (e) => {
+  const tr = e.target.closest("tr[data-cid]");
+  if (tr) tr.classList.remove("dragging");
+  dragId = null;
+});
+$("#channel-table tbody").addEventListener("dragover", (e) => e.preventDefault());
+$("#channel-table tbody").addEventListener("drop", (e) => {
+  e.preventDefault();
+  const tr = e.target.closest("tr[data-cid]");
+  if (!tr || !dragId || tr.dataset.cid === dragId || chSort.key !== "priority") return;
+  const order = priorityOrder();
+  const from = order.indexOf(dragId);
+  const to = order.indexOf(tr.dataset.cid);
+  if (from < 0 || to < 0) return;
+  order.splice(from, 1);
+  order.splice(to, 0, dragId);
+  reorderChannels(order);
+});
 
 window.balanceChannel = async (id) => {
   toast("正在查询上游余额…");

@@ -385,6 +385,34 @@ input[type="checkbox"] { accent-color: var(--primary); width: 15px; height: 15px
 .search-item .min-w-0 { min-width: 0; flex: 1; }
 .search-item b { font-size: 13.5px; }
 
+/* ---------- 渠道表：工具栏 / 排序 / 行内编辑 / 操作菜单 ---------- */
+.ch-toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+.ch-toolbar input { max-width: 220px; }
+.ch-toolbar select { max-width: 130px; }
+#channel-table th[data-sort] { cursor: pointer; user-select: none; white-space: nowrap; }
+#channel-table th[data-sort]:hover { color: var(--text); }
+#channel-table th .sort-arrow { display: inline-block; width: 14px; font-size: 10px; color: var(--primary); }
+.editable { cursor: text; border-bottom: 1px dashed var(--border-strong); padding: 1px 4px; border-radius: 3px; }
+.editable:hover { background: var(--hover-bg); }
+.cell-input { width: 72px; padding: 4px 8px; font-size: 13px; }
+.ops-cell { white-space: nowrap; }
+.btn.icon { padding: 3px 8px; font-size: 12px; line-height: 1.2; }
+.ops-menu { position: relative; display: inline-block; }
+.ops-drop {
+  position: absolute; right: 0; top: calc(100% + 4px); z-index: 30; min-width: 136px;
+  background: var(--panel-solid); border: 1px solid var(--border);
+  border-radius: 10px; padding: 5px; box-shadow: 0 8px 24px rgba(0,0,0,.22);
+}
+.ops-drop button {
+  display: block; width: 100%; text-align: left; padding: 7px 10px;
+  background: none; border: none; color: var(--text); border-radius: 7px;
+  font-size: 13px; cursor: pointer; font-family: inherit;
+}
+.ops-drop button:hover { background: var(--hover-bg); }
+.ops-drop button.danger { color: var(--err); }
+#channel-table tr.dragging { opacity: .45; }
+#channel-table tbody tr[draggable="true"] { cursor: grab; }
+
 /* ---------- 模型获取/验证 ---------- */
 .picker-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; grid-column: 2; }
 .model-picker {

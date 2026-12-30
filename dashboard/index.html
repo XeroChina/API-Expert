@@ -85,9 +85,20 @@
         <button class="btn primary" id="btn-add-channel">＋ 添加渠道</button>
       </div>
       <div class="panel">
+        <div class="ch-toolbar">
+          <input id="ch-filter" placeholder="搜索名称 / 地址…">
+          <select id="ch-status-filter">
+            <option value="">全部状态</option>
+            <option value="on">运行中</option>
+            <option value="off">已停用</option>
+          </select>
+          <span class="muted" id="ch-count"></span>
+          <span class="spacer"></span>
+          <span class="muted">拖拽行或点 ↑↓ 调整优先级顺序</span>
+        </div>
         <table class="tbl" id="channel-table">
           <thead><tr>
-            <th>启停</th><th>名称</th><th>接口地址</th><th>模型</th><th>优先级</th><th>权重</th><th>状态</th><th>操作</th>
+            <th>启停</th><th data-sort="name">名称 <span class="sort-arrow"></span></th><th>接口地址</th><th>模型</th><th data-sort="priority">优先级 <span class="sort-arrow"></span></th><th data-sort="weight">权重 <span class="sort-arrow"></span></th><th>状态</th><th>操作</th>
           </tr></thead>
           <tbody></tbody>
         </table>

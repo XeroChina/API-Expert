@@ -541,6 +541,28 @@ async def channels_delete(cid: str, request: Request):
     return JSONResponse({"detail": "渠道不存在"}, status_code=404)
 
 
+@app.post("/admin/api/channels/reorder")
+async def channels_reorder(request: Request):
+    """按给定顺序重写 priority（1..n 单调递增）。以 ordered_ids 作为乐观锁：
+    与当前渠道集合不一致（期间有增删）则回 409，让前端刷新后重试。"""
+    g = _admin_guard(request)
+    if g:
+        return g
+    body = await request.json()
+    ordered = [str(x) for x in (body.get("ordered_ids") or [])]
+    st = store_mod.get_store()
+    cur_ids = [c["id"] for c in st.config["channels"]]
+    if not ordered or set(ordered) != set(cur_ids) or len(ordered) != len(cur_ids):
+        return JSONResponse({"detail": "渠道列表已变更，请刷新后重试"}, status_code=409)
+    for i, cid in enumerate(ordered):
+        for c in st.config["channels"]:
+            if c["id"] == cid:
+                c["priority"] = i + 1
+                break
+    st.save()
+    return {"ok": True, "count": len(ordered)}
+
+
 @app.post("/admin/api/channels/{cid}/toggle")
 async def channels_toggle(cid: str, request: Request):
     g = _admin_guard(request)
