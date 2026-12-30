@@ -95,7 +95,10 @@ def main():
     from . import store as store_mod
     st = store_mod.get_store()
     host = args.host or st.settings["host"]
-    port = args.port or int(st.settings["port"])
+    try:
+        port = args.port or int(st.settings["port"])
+    except (TypeError, ValueError):
+        port = 20128  # settings 已被 store.sanitize_settings 兜底；此处再防御一次
     log = logging.getLogger("zhuanjia")
 
     if args.headless:

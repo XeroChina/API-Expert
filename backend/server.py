@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import sys
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -28,9 +29,11 @@ from .router_engine import UpstreamError, breaker, candidates_for, candidates_fo
 
 app = FastAPI(title=APP_NAME, version=__version__, docs_url=None, redoc_url=None)
 
+# CORS（F2 收窄）：面板与网关同源部署（dashboard 由本服务直接提供），跨域只放行本机回环来源，
+# 避免任意外部网页在用户浏览器里直接调用本地管理接口。非浏览器客户端（SDK/curl）不受 CORS 影响。
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=["X-Route-Channel", "X-Route-Latency"],
@@ -204,6 +207,7 @@ def _emb_summary(payload: dict) -> str:
 
 # ---- Key 池轮换 ----
 _key_cursor: dict[str, int] = {}  # channel_id -> 上次成功 Key 的下标
+_key_cursor_lock = threading.Lock()  # F3：并发下保护游标读改
 
 
 def _channel_key_sequence(st, channel: dict) -> list[str]:
@@ -211,14 +215,16 @@ def _channel_key_sequence(st, channel: dict) -> list[str]:
     keys = st.channel_keys(channel)
     if len(keys) <= 1:
         return keys
-    i = _key_cursor.get(channel["id"], 0) % len(keys)
+    with _key_cursor_lock:
+        i = _key_cursor.get(channel["id"], 0) % len(keys)
     return keys[i:] + keys[:i]
 
 
 def _mark_key_success(st, channel: dict, key: str):
     keys = st.channel_keys(channel)
     if key in keys:
-        _key_cursor[channel["id"]] = keys.index(key)
+        with _key_cursor_lock:
+            _key_cursor[channel["id"]] = keys.index(key)
 
 
 def _with_key(channel: dict, key: str | None) -> dict:
@@ -714,6 +720,31 @@ async def channels_list(request: Request):
     return out
 
 
+def _safe_int(v, default: int) -> int:
+    """F1：宽松整数转换（非法/布尔 → default），避免面板传脏值导致 500。"""
+    try:
+        if isinstance(v, bool):
+            return default
+        return int(float(v))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_timeout(v):
+    """渠道超时（秒）：空/非法/非正数 → None（用全局超时）；上限 3600。"""
+    if v in (None, ""):
+        return None
+    try:
+        if isinstance(v, bool):
+            return None
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if f != f or f <= 0:
+        return None
+    return min(f, 3600.0)
+
+
 def _channel_sanitize(body: dict) -> dict:
     """归一化渠道数据。Key 池：api_keys 列表（明文入参，DPAPI 加密落盘）。"""
     from . import crypto
@@ -736,10 +767,10 @@ def _channel_sanitize(body: dict) -> dict:
         "api_key": first,
         "api_keys": enc if enc else None,
         "models": [m.strip() for m in (body.get("models") or []) if m and m.strip()],
-        "priority": int(body.get("priority", 100)),
-        "weight": max(1, int(body.get("weight", 1))),
+        "priority": _safe_int(body.get("priority", 100), 100),
+        "weight": max(1, _safe_int(body.get("weight", 1), 1)),
         "enabled": bool(body.get("enabled", True)),
-        "timeout": float(body["timeout"]) if body.get("timeout") not in (None, "") else None,
+        "timeout": _safe_timeout(body.get("timeout")),
         "note": body.get("note") or "",
         "quota": quota_mod.normalize(body.get("quota")),
         "created_at": body.get("created_at") or int(time.time()),
@@ -1372,14 +1403,37 @@ async def settings_put(request: Request):
         if k in body:
             patch[k] = body[k]
     if "port" in patch:
-        p = int(patch["port"])
+        try:
+            if isinstance(patch["port"], bool):
+                raise ValueError
+            p = int(patch["port"])
+        except (TypeError, ValueError):
+            return JSONResponse({"detail": "端口范围 1-65535"}, status_code=400)
         if not (1 <= p <= 65535):
             return JSONResponse({"detail": "端口范围 1-65535"}, status_code=400)
         patch["port"] = p
+    if "host" in patch and (not isinstance(patch["host"], str) or not patch["host"].strip()):
+        return JSONResponse({"detail": "监听地址不能为空"}, status_code=400)
     if "default_strategy" in patch:
         from .router_engine import STRATEGIES
         if patch["default_strategy"] not in STRATEGIES:
             return JSONResponse({"detail": "不支持的路由策略"}, status_code=400)
+    # F1：数值项类型/范围校验，脏值回 400 而非 500
+    for k, lo, hi, cast in (("timeout_seconds", 5, 3600, float), ("connect_timeout", 1, 120, float),
+                            ("cooldown_failures", 1, 100, int), ("cooldown_seconds", 1, 3600, float)):
+        if k in patch:
+            try:
+                if isinstance(patch[k], bool):
+                    raise ValueError
+                n = cast(patch[k])
+                if n != n or not (lo <= n <= hi):
+                    raise ValueError
+            except (TypeError, ValueError, OverflowError):
+                return JSONResponse({"detail": f"{k} 需为 {lo}-{hi} 之间的数字"}, status_code=400)
+            patch[k] = n
+    for k in ("auth_required", "autostart", "tray_on_close", "onboarded"):
+        if k in patch:
+            patch[k] = bool(patch[k])
     if body.get("admin_password") is not None and body["admin_password"] != "":
         patch["admin_password"] = str(body["admin_password"])[:128]
     if body.get("clear_admin_password"):

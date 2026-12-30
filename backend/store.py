@@ -145,6 +145,77 @@ def _default_config() -> dict:
     }
 
 
+# settings 合法策略白名单（与 router_engine.STRATEGIES 保持一致；此处不 import 避免循环依赖）
+_SETTING_STRATEGIES = ("priority", "round_robin", "weighted", "quota_aware", "latency", "race")
+
+
+def sanitize_settings(settings: dict) -> list[str]:
+    """F1：就地校验收到的 settings 类型/范围，非法值回落默认并返回告警列表。
+    用于配置加载（手改 config.json 写错也不会崩溃）与管理端保存。"""
+    warns = []
+
+    def revert(key, why=""):
+        cur = settings.get(key)
+        settings[key] = DEFAULT_SETTINGS[key]
+        warns.append(f"设置项 {key}={cur!r} 非法{('（' + why + '）') if why else ''}，已回落默认值 {DEFAULT_SETTINGS[key]!r}")
+
+    # port：1-65535 的整数（允许数字字符串，自动转 int）
+    p = settings.get("port")
+    try:
+        if isinstance(p, bool):
+            raise ValueError
+        pi = int(p)
+        if not (1 <= pi <= 65535):
+            raise ValueError
+        settings["port"] = pi
+    except (TypeError, ValueError):
+        revert("port", "需为 1-65535 的整数")
+
+    # host：非空字符串
+    h = settings.get("host")
+    if not isinstance(h, str) or not h.strip():
+        revert("host", "需为非空字符串")
+    else:
+        settings["host"] = h.strip()
+
+    # 路由策略白名单
+    if settings.get("default_strategy") not in _SETTING_STRATEGIES:
+        revert("default_strategy", "不支持的策略名")
+
+    # 数值区间
+    def num(key, lo, hi, cast=float):
+        v = settings.get(key)
+        try:
+            if isinstance(v, bool):
+                raise ValueError
+            n = cast(v)
+            if n != n or not (lo <= n <= hi):
+                raise ValueError
+            settings[key] = n
+        except (TypeError, ValueError):
+            revert(key, f"需在 {lo}-{hi} 之间")
+
+    num("timeout_seconds", 5, 3600)
+    num("connect_timeout", 1, 120)
+    num("cooldown_failures", 1, 100, int)
+    num("cooldown_seconds", 1, 3600)
+
+    # 布尔项
+    for key in ("auth_required", "autostart", "tray_on_close", "onboarded"):
+        if not isinstance(settings.get(key), bool):
+            revert(key, "需为 true/false")
+
+    # 管理员口令必须为字符串
+    if not isinstance(settings.get("admin_password"), str):
+        revert("admin_password", "需为字符串")
+
+    # free_sources 必须为字符串列表
+    fs = settings.get("free_sources")
+    if not isinstance(fs, list) or not all(isinstance(x, str) for x in fs):
+        revert("free_sources", "需为网址列表")
+    return warns
+
+
 def _local_offset_sec() -> int:
     """本地时区相对 UTC 的偏移秒数（东为正，含夏令时）。北京=+28800。"""
     lt = time.localtime()
@@ -184,6 +255,9 @@ class Store:
         cfg.setdefault("settings", {})
         for k, v in DEFAULT_SETTINGS.items():
             cfg["settings"].setdefault(k, v)
+        # F1：类型/范围校验（手改 config.json 写错也不会崩溃，自动回落默认并告警）
+        for w in sanitize_settings(cfg["settings"]):
+            print(f"[config] {w}", file=sys.stderr)
         for section in ("channels", "aliases", "api_keys"):
             cfg.setdefault(section, [])
         if not cfg["api_keys"]:
@@ -229,12 +303,14 @@ class Store:
     def settings(self) -> dict:
         return self.config["settings"]
 
-    def update_settings(self, patch: dict):
+    def update_settings(self, patch: dict) -> list[str]:
         with LOCK:
             for k in DEFAULT_SETTINGS:
                 if k in patch:
                     self.settings[k] = patch[k]
+            warns = sanitize_settings(self.settings)
             self._save()
+            return warns
 
     # ---- SQLite 日志 ----
     def _init_db(self):

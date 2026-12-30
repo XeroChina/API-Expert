@@ -9,6 +9,7 @@ from . import store as store_mod
 
 # 全局路由策略白名单（settings.default_strategy）
 STRATEGIES = ("priority", "round_robin", "weighted", "quota_aware", "latency", "race")
+_RR_LOCK = threading.Lock()  # 轮询计数器的并发保护
 
 
 class UpstreamError(Exception):
@@ -109,11 +110,12 @@ def _order_by_strategy(candidates: list[tuple[dict, str]], model: str):
     """candidates: [(channel, target_model)] → 按全局策略排序后的新列表"""
     strategy = store_mod.get_store().settings.get("default_strategy", "priority")
     if strategy == "round_robin":
-        # 轮询：按候选数取模旋转
+        # 轮询：按候选数取模旋转（F3：计数器加锁，避免并发请求读到同一序号）
         n = len(candidates)
         if n > 1:
-            idx = getattr(_order_by_strategy, "_rr", 0)
-            _order_by_strategy._rr = idx + 1
+            with _RR_LOCK:
+                idx = getattr(_order_by_strategy, "_rr", 0)
+                _order_by_strategy._rr = idx + 1
             return candidates[idx % n :] + candidates[: idx % n]
         return candidates
     if strategy == "weighted":

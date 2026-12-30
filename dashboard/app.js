@@ -46,15 +46,29 @@ let logPage = 0, logPageSize = 50;
 async function api(path, opts = {}) {
   const headers = Object.assign({"Content-Type": "application/json"}, opts.headers || {});
   if (ADMIN_TOKEN) headers["X-Admin-Token"] = ADMIN_TOKEN;
-  const resp = await fetch("/admin/api" + path, {
-    method: opts.method || "GET",
-    headers,
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
-  });
-  if (resp.status === 401) { showLogin(); throw new Error("需要登录"); }
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
-  return data;
+  // F4：支持 opts.timeout（毫秒）超时中断，避免免费测速/余额等长请求无限悬挂
+  const timeoutMs = Number(opts.timeout) > 0 ? Number(opts.timeout) : 0;
+  const ctrl = new AbortController();
+  const timer = timeoutMs ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    const resp = await fetch("/admin/api" + path, {
+      method: opts.method || "GET",
+      headers,
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+      signal: ctrl.signal,
+    });
+    if (resp.status === 401) { showLogin(); throw new Error("需要登录"); }
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+    return data;
+  } catch (e) {
+    if (e && e.name === "AbortError") {
+      throw new Error(timeoutMs ? `请求超时（${Math.round(timeoutMs / 1000)} 秒）` : "请求已取消");
+    }
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function toast(msg, type = "ok") {
