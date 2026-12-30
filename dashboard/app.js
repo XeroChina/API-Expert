@@ -124,6 +124,7 @@ function showLogin() {
 function switchView(name) {
   $$("nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === name));
   $$(".view").forEach((v) => v.classList.toggle("hidden", v.dataset.view !== name));
+  if (typeof applyVisibleTableWidths === "function") applyVisibleTableWidths();
   if (name === "dashboard") loadOverview();
   if (name === "channels") loadChannels();
   if (name === "routes") loadRoutes();
@@ -1470,6 +1471,175 @@ $("#btn-save-settings").addEventListener("click", async () => {
   setTimeout(() => ($("#settings-msg").textContent = ""), 4000);
 });
 
+/* ---------------- 表格列宽拖拽 + 记忆 ----------------
+ * 说明：表头（thead）是静态 HTML，tbody 重绘不影响列宽；
+ * 宽度按列名存 localStorage["zj_colw_<tableId>"]，刷新/切视图/重开浏览器自动套用；
+ * 首次拖动某表时才切到 table-layout:fixed（避免影响未拖过的表默认排版）；
+ * 双击列右边缘恢复默认宽度。 */
+const COL_MIN_W = 60;
+const RESUMABLE_TABLE_IDS = ["channel-table", "log-table", "key-table", "recent-table"];
+
+function colKeyOf(th, idx) {
+  return (th.dataset.colkey || th.textContent || "").trim() || ("col" + idx);
+}
+
+function loadColWidths(tableId) {
+  try {
+    const raw = localStorage.getItem("zj_colw_" + tableId);
+    const obj = raw ? JSON.parse(raw) : null;
+    return obj && typeof obj === "object" ? obj : null;
+  } catch (e) { return null; }
+}
+
+function saveColWidths(tableId, map) {
+  try {
+    if (map) localStorage.setItem("zj_colw_" + tableId, JSON.stringify(map));
+    else localStorage.removeItem("zj_colw_" + tableId);
+  } catch (e) { /* 隐私模式/配额满时忽略 */ }
+}
+
+function tableIsVisible(tbl) {
+  return !!(tbl && tbl.offsetParent !== null && tbl.getBoundingClientRect().width > 0);
+}
+
+function applyColumnWidths(tbl, widths) {
+  const ths = [...tbl.querySelectorAll("thead th")];
+  let total = 0;
+  ths.forEach((th, i) => {
+    const key = colKeyOf(th, i);
+    const def = tbl._colDefaults ? tbl._colDefaults[key] : null;
+    let w = widths && widths[key] != null ? Number(widths[key]) : def;
+    if (!Number.isFinite(w) || w < COL_MIN_W) w = def || COL_MIN_W;
+    w = Math.round(w);
+    th.style.width = w + "px";
+    total += w;
+  });
+  if (ths.length) {
+    tbl.style.tableLayout = "fixed";
+    tbl.style.width = total + "px";
+    tbl.classList.add("col-fixed");
+    tbl.dataset.colFixed = "1";
+  }
+}
+
+function ensureColFixed(tbl) {
+  if (tbl.dataset.colFixed === "1") return true;
+  if (!tableIsVisible(tbl)) return false;
+  const ths = [...tbl.querySelectorAll("thead th")];
+  if (!ths.length) return false;
+  // 先按当前自动布局测量每列默认宽度
+  if (!tbl._colDefaults) {
+    const defaults = {};
+    ths.forEach((th, i) => { defaults[colKeyOf(th, i)] = Math.max(COL_MIN_W, Math.round(th.getBoundingClientRect().width)); });
+    tbl._colDefaults = defaults;
+  }
+  applyColumnWidths(tbl, null);
+  return true;
+}
+
+function currentWidthMap(tbl) {
+  const map = {};
+  [...tbl.querySelectorAll("thead th")].forEach((th, i) => {
+    map[colKeyOf(th, i)] = Math.round(th.getBoundingClientRect().width);
+  });
+  return map;
+}
+
+function resetColumnWidth(tbl, th, idx) {
+  const key = colKeyOf(th, idx);
+  const defs = tbl._colDefaults || {};
+  if (!defs[key]) return;
+  const map = currentWidthMap(tbl);
+  // 若所有列都已回到默认宽度（误差 1px 内）→ 整体退出固定布局
+  const allDefault = Object.keys(defs).every((k) => Math.abs((map[k] || 0) - defs[k]) <= 1 || k === key);
+  if (allDefault) {
+    [...tbl.querySelectorAll("thead th")].forEach((t) => { t.style.width = ""; });
+    tbl.style.tableLayout = "";
+    tbl.style.width = "";
+    tbl.classList.remove("col-fixed");
+    tbl.dataset.colFixed = "";
+    saveColWidths(tbl.id, null);
+    return;
+  }
+  map[key] = defs[key];
+  applyColumnWidths(tbl, map);
+  saveColWidths(tbl.id, currentWidthMap(tbl));
+}
+
+function startColumnDrag(tbl, th, idx, ev) {
+  if (!ensureColFixed(tbl)) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  const startX = ev.clientX;
+  const startW = Math.max(COL_MIN_W, Math.round(th.getBoundingClientRect().width));
+  const resizer = ev.currentTarget;
+  resizer.classList.add("active");
+  document.body.classList.add("col-resizing");
+  const onMove = (e) => {
+    const w = Math.max(COL_MIN_W, Math.round(startW + (e.clientX - startX)));
+    th.style.width = w + "px";
+    const ths = [...tbl.querySelectorAll("thead th")];
+    tbl.style.width = ths.reduce((s, t) => s + Math.round(t.getBoundingClientRect().width), 0) + "px";
+  };
+  const onUp = () => {
+    resizer.classList.remove("active");
+    document.body.classList.remove("col-resizing");
+    window.removeEventListener("mousemove", onMove);
+    window.removeEventListener("mouseup", onUp);
+    saveColWidths(tbl.id, currentWidthMap(tbl));
+  };
+  window.addEventListener("mousemove", onMove);
+  window.addEventListener("mouseup", onUp);
+}
+
+function initResizableTables() {
+  for (const id of RESUMABLE_TABLE_IDS) {
+    const tbl = document.getElementById(id);
+    if (!tbl || tbl.dataset.colInit === "1") continue;
+    tbl.dataset.colInit = "1";
+    // 包一层横向滚动容器
+    if (tbl.parentElement && !tbl.parentElement.classList.contains("tbl-wrap")) {
+      const wrap = document.createElement("div");
+      wrap.className = "tbl-wrap";
+      tbl.parentElement.insertBefore(wrap, tbl);
+      wrap.appendChild(tbl);
+    }
+    // 表头插入拖拽手柄
+    [...tbl.querySelectorAll("thead th")].forEach((th, idx) => {
+      th.title = th.title || "拖动右边缘调整列宽，双击恢复默认";
+      const h = document.createElement("span");
+      h.className = "col-resizer";
+      h.title = "拖动调整列宽；双击恢复默认";
+      h.addEventListener("mousedown", (e) => startColumnDrag(tbl, th, idx, e));
+      h.addEventListener("dblclick", (e) => {
+        e.preventDefault(); e.stopPropagation();
+        ensureColFixed(tbl);
+        resetColumnWidth(tbl, th, idx);
+      });
+      h.addEventListener("click", (e) => e.stopPropagation());
+      th.appendChild(h);
+    });
+  }
+}
+
+function applyVisibleTableWidths() {
+  for (const id of RESUMABLE_TABLE_IDS) {
+    const tbl = document.getElementById(id);
+    if (!tbl || !tableIsVisible(tbl)) continue;
+    const saved = loadColWidths(id);
+    if (!saved) continue;
+    // 已有记忆宽度：套用（首次确保默认宽度快照存在）
+    if (tbl._colDefaults == null) {
+      const defaults = {};
+      [...tbl.querySelectorAll("thead th")].forEach((th, i) => {
+        defaults[colKeyOf(th, i)] = Math.max(COL_MIN_W, Math.round(th.getBoundingClientRect().width));
+      });
+      tbl._colDefaults = defaults;
+    }
+    applyColumnWidths(tbl, saved);
+  }
+}
+
 /* ---------------- 启动 ---------------- */
 
 async function boot() {
@@ -1488,6 +1658,9 @@ async function boot() {
 
 $("#login-btn").addEventListener("click", () => tryLogin($("#login-pwd").value).catch(() => $("#login-err").classList.remove("hidden")));
 $("#login-pwd").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#login-btn").click(); });
+
+// 表格列宽拖拽初始化（脚本位于 body 末尾，DOM 已就绪）
+initResizableTables();
 
 (async () => {
   // 探测是否需要登录：请求一个只读接口

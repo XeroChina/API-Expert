@@ -521,3 +521,17 @@ input[type="checkbox"] { accent-color: var(--primary); width: 15px; height: 15px
 }
 
 .quota-line { margin-top: 2px; font-size: 11px; line-height: 1.35; }
+
+/* ---------- 表格列宽拖拽 / 横向滚动 ---------- */
+.tbl-wrap { width: 100%; overflow-x: auto; }
+.tbl-wrap > .tbl { min-width: 100%; }
+.tbl.col-fixed { table-layout: fixed; }
+.tbl.col-fixed th, .tbl.col-fixed td { overflow: hidden; text-overflow: ellipsis; }
+.tbl th { position: relative; }
+.col-resizer {
+  position: absolute; top: 0; right: 0; width: 7px; height: 100%;
+  cursor: col-resize; user-select: none; touch-action: none;
+  border-right: 2px solid transparent; box-sizing: border-box;
+}
+.col-resizer:hover, .col-resizer.active { border-right-color: var(--primary); background: rgba(99,102,241,.12); }
+body.col-resizing, body.col-resizing * { cursor: col-resize !important; user-select: none !important; }
