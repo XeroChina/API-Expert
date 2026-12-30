@@ -1270,43 +1270,329 @@ async def free_custom_update(eid: str, request: Request):
     return entry
 
 
+# ---- 免费资源：检索源并发控制 / 缓存 / 可更新条目 ----
+
+_FREE_SEARCH_LOCK = asyncio.Lock()
+_FREE_INFLIGHT = False           # 在途标志（事件循环内同步读写，保证同一时刻只有一个检索）
+_FREE_AUTO_THROTTLE_SEC = 24 * 3600
+
+
+def _effective_free_sources(st) -> list[dict]:
+    """取当前生效的检索源：优先 v2 中启用的源；没有则兼容旧 free_sources；再没有用默认源。"""
+    v2 = st.settings.get("free_sources_v2")
+    sources = [dict(s) for s in (v2 or []) if isinstance(s, dict) and s.get("enabled", True) and s.get("url")]
+    if sources:
+        return sources
+    legacy = [u.strip() for u in (st.settings.get("free_sources") or []) if isinstance(u, str) and u.strip()]
+    if legacy:
+        return [s for s in freesearch.legacy_to_v2(legacy) if s.get("enabled", True)]
+    return freesearch.default_sources_v2()
+
+
+def _cache_item(it: dict) -> dict:
+    """缓存用精简条目（去掉内部 _source 等大字段，保留弹窗展示/导入/更新所需字段）。"""
+    return {
+        "name": it.get("name", ""),
+        "kind": it.get("kind", "tier"),
+        "base_url": it.get("base_url", ""),
+        "models": list(it.get("models") or []),
+        "needs_key": bool(it.get("needs_key", True)),
+        "quota": it.get("quota", ""),
+        "notes": it.get("notes", ""),
+        "signup": it.get("signup", ""),
+        "checked": it.get("checked", ""),
+        "existing": it.get("existing", ""),
+        "existing_id": it.get("existing_id", ""),
+        "from_sources": it.get("from_sources", 0),
+        "source_type": it.get("source_type", ""),
+        "source_name": it.get("source_name", ""),
+        "update_candidate": it.get("update_candidate") or None,
+        "alternatives": [
+            {"name": a.get("name", ""), "quota": a.get("quota", "")}
+            for a in (it.get("alternatives") or [])[:4] if isinstance(a, dict)
+        ],
+    }
+
+
+def _compute_update_candidates(items: list[dict], existing: list[dict]) -> None:
+    """给与目录已有条目匹配、且额度/核实日期等有差异的条目挂 update_candidate（就地修改）。"""
+    by_id = {e["id"]: e for e in existing}
+    for it in items:
+        it.pop("update_candidate", None)
+        eid = it.get("existing_id") or ""
+        old = by_id.get(eid)
+        if not eid or not old:
+            continue
+        cand = {}
+        for k in ("quota", "checked", "signup"):
+            nv = str(it.get(k) or "").strip()
+            ov = str(old.get(k) or "").strip()
+            if nv and nv != ov:
+                cand[k] = nv[:300]
+        nk = str(it.get("kind") or "").strip()
+        if nk in freecatalog.KIND_LABELS and nk != (old.get("kind") or ""):
+            cand["kind"] = nk
+        if cand:
+            it["update_candidate"] = {
+                "id": eid,
+                "name": old.get("name") or it.get("name", ""),
+                "old": {k: old.get(k) for k in cand},
+                "new": cand,
+            }
+
+
+async def _execute_free_search(st, auto: bool = False) -> dict:
+    """真正执行一次抓取（调用方须已持有 _FREE_SEARCH_LOCK / 置位 _FREE_INFLIGHT）。"""
+    sources = _effective_free_sources(st)
+    existing = freecatalog.all_entries(st)
+    client = await upstream.get_client()
+
+    async def one(src: dict):
+        try:
+            res = await freesearch.fetch_source(
+                client, src["url"], src.get("type") or None,
+                with_commit=(src.get("type") == "github"),
+            )
+        except Exception as e:  # 防御：单源异常不影响其它源
+            res = {
+                "ok": False, "kind": "-", "items": [],
+                "error": f"{type(e).__name__}: {e}"[:200],
+                "meta": {"status": 0, "parser": "-", "item_count": 0, "latest_checked": ""},
+            }
+        if res.get("ok"):
+            for it in res.get("items") or []:
+                it["_source"] = src["url"]
+                it["source_type"] = src.get("type") or "web"
+                it["source_name"] = src.get("name") or ""
+            freesearch.annotate_duplicates(res.get("items") or [], existing)
+            _compute_update_candidates(res.get("items") or [], existing)
+        return src, res
+
+    results = await asyncio.gather(*[one(s) for s in sources])
+    out_sources, all_items = [], []
+    for src, res in results:
+        items = res.get("items") or []
+        if res.get("ok"):
+            all_items.extend(items)
+        meta = res.get("meta") or {}
+        out_sources.append({
+            "id": src.get("id", ""), "type": src.get("type", "web"),
+            "name": src.get("name") or freesearch.name_from_url(src["url"]),
+            "url": src["url"],
+            "ok": bool(res.get("ok")), "kind": res.get("kind", "-"),
+            "error": res.get("error", ""), "items": items, "meta": meta,
+        })
+    merged = freesearch._merge_entries(all_items) if all_items else []
+    cand_by_id = {}
+    for it in all_items:
+        if it.get("update_candidate"):
+            cand_by_id.setdefault(it["update_candidate"]["id"], it["update_candidate"])
+    for m in merged:
+        m.pop("update_candidate", None)
+        eid = m.get("existing_id") or ""
+        if eid in cand_by_id:
+            m["update_candidate"] = cand_by_id[eid]
+    updatable = len(cand_by_id)
+
+    now = int(time.time())
+    cache = st.config.get("free_search_cache") or {}
+    prev_attempt = int(cache.get("last_attempt_ts") or cache.get("ts") or 0)
+    # 时间口径：last_attempt_ts = max(手动, 自动)（单调不回退），任何一次完成都更新（含部分/全部失败）
+    last_attempt = max(now, prev_attempt)
+    any_ok = any(s["ok"] for s in out_sources)
+    last_success = last_attempt if any_ok else int(cache.get("last_success_ts") or 0)
+    cache_sources = []
+    for s in out_sources:
+        meta = s.get("meta") or {}
+        cache_sources.append({
+            "id": s["id"], "type": s["type"], "name": s["name"], "url": s["url"],
+            "ok": s["ok"], "kind": s["kind"], "error": s["error"],
+            "item_count": len(s["items"]),
+            "meta": {
+                "status": meta.get("status", 0), "bytes": meta.get("bytes", 0),
+                "parser": meta.get("parser", ""), "latest_checked": meta.get("latest_checked", ""),
+                "repo_updated": meta.get("repo_updated", ""), "via_mirror": bool(meta.get("via_mirror")),
+                "fetched_at": meta.get("fetched_at", now), "final_url": meta.get("final_url", s["url"]),
+                "source_type": meta.get("source_type", s["type"]),
+            },
+            "items": [_cache_item(it) for it in s["items"]],
+        })
+    new_cache = {
+        "ts": last_attempt,
+        "last_attempt_ts": last_attempt,
+        "last_success_ts": last_success,
+        "auto_last_ts": now if auto else int(cache.get("auto_last_ts") or 0),
+        "manual_last_ts": int(cache.get("manual_last_ts") or 0) if auto else now,
+        "ok_count": sum(1 for s in out_sources if s["ok"]),
+        "updatable_count": updatable,
+        "sources": cache_sources,
+        "merged": [_cache_item(m) for m in merged],
+    }
+    st.config["free_search_cache"] = new_cache
+    st.save()
+    return {
+        "sources": out_sources, "merged": merged, "ts": last_attempt,
+        "last_attempt_ts": last_attempt, "last_success_ts": last_success,
+        "updatable_count": updatable, "auto": auto, "busy": False,
+    }
+
+
+@app.post("/admin/api/free/sources/test")
+async def free_source_test(request: Request):
+    """检测单个检索源：只抓这一个源并返回解析元信息，不写缓存、不改目录。"""
+    g = _admin_guard(request)
+    if g:
+        return g
+    body = await request.json()
+    if not isinstance(body, dict):
+        return JSONResponse({"detail": "请求格式不正确"}, status_code=400)
+    src = body.get("source") if isinstance(body.get("source"), dict) else body
+    url = str(src.get("url") or "").strip()
+    stype = str(src.get("type") or "").strip().lower() or None
+    test_url = freesearch.to_raw_url(url)
+    parsed = urllib.parse.urlparse(test_url or url)
+    if not url or parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return JSONResponse({"detail": "地址需为 http/https 开头的完整网址"}, status_code=400)
+    client = await upstream.get_client()
+    res = await freesearch.fetch_source(client, url, stype, with_commit=(stype == "github" or freesearch.guess_source_type(url) == "github"))
+    items = res.get("items") or []
+    return {
+        "ok": bool(res.get("ok")), "kind": res.get("kind", "-"), "error": res.get("error", ""),
+        "item_count": len(items),
+        "sample": [str(it.get("name") or "") for it in items[:3]],
+        "meta": res.get("meta") or {},
+    }
+
+
 @app.post("/admin/api/free/search")
 async def free_search(request: Request):
-    """手动触发的在线检索：抓取配置的源页面，解析条目并标注与现有目录的重复情况。不写库。"""
+    """手动触发的在线检索：抓取配置的源页面，解析条目并标注与现有目录的重复情况。只写缓存，不写目录。"""
+    global _FREE_INFLIGHT
+    g = _admin_guard(request)
+    if g:
+        return g
+    if _FREE_INFLIGHT:
+        return JSONResponse({"detail": "已有检索进行中，请稍候再试"}, status_code=409)
+    _FREE_INFLIGHT = True
+    st = store_mod.get_store()
+    try:
+        async with _FREE_SEARCH_LOCK:
+            return await _execute_free_search(st, auto=False)
+    except Exception as e:
+        return JSONResponse({"detail": f"检索失败：{type(e).__name__}: {e}"[:240]}, status_code=500)
+    finally:
+        _FREE_INFLIGHT = False
+
+
+@app.post("/admin/api/free/auto_check")
+async def free_auto_check(request: Request):
+    """自动检查（打开免费资源页时由前端触发）：受 free_auto_check 开关与 24h 节流约束，
+    只更新缓存与「有 N 条可更新」角标，不自动改目录。"""
+    global _FREE_INFLIGHT
     g = _admin_guard(request)
     if g:
         return g
     st = store_mod.get_store()
-    sources = [s.strip() for s in st.settings.get("free_sources") if s and s.strip()]
-    if not sources:
-        sources = list(freesearch.DEFAULT_SOURCES)
-    existing = freecatalog.all_entries(st)
-    client = await upstream.get_client()
-    out = []
-    all_items = []
-    for url in sources:
-        res = await freesearch.fetch_source(client, url)
-        if res["ok"]:
-            for it in res["items"]:
-                it["_source"] = url
-            freesearch.annotate_duplicates(res["items"], existing)
-            all_items.extend(res["items"])
-        out.append({"url": url, **res})
-    merged = freesearch._merge_entries(all_items) if all_items else []
-    return {"sources": out, "merged": merged}
+    if not st.settings.get("free_auto_check", True):
+        return {"skipped": "disabled", "busy": False}
+    cache = st.config.get("free_search_cache") or {}
+    now = int(time.time())
+    last = int(cache.get("last_attempt_ts") or cache.get("ts") or 0)
+    if last and (now - last) < _FREE_AUTO_THROTTLE_SEC:
+        return {"skipped": "fresh", "busy": False, "ts": last,
+                "updatable_count": int(cache.get("updatable_count") or 0)}
+    if _FREE_INFLIGHT:
+        return {"busy": True, "skipped": "busy"}
+    _FREE_INFLIGHT = True
+    try:
+        async with _FREE_SEARCH_LOCK:
+            return await _execute_free_search(st, auto=True)
+    except Exception as e:
+        return JSONResponse({"detail": f"自动检查失败：{type(e).__name__}: {e}"[:240]}, status_code=500)
+    finally:
+        _FREE_INFLIGHT = False
+
+
+@app.get("/admin/api/free/cache")
+async def free_cache_get(request: Request):
+    """返回最近一次检索的缓存（弹窗可先秒显，再后台刷新）。"""
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    cache = st.config.get("free_search_cache") or {}
+    if not cache or not cache.get("sources"):
+        return {"cached": False, "sources": [], "merged": [], "ts": 0, "updatable_count": 0}
+    out = dict(cache)
+    out["cached"] = True
+    out.setdefault("ts", cache.get("last_attempt_ts") or 0)
+    out.setdefault("last_attempt_ts", cache.get("ts") or 0)
+    return out
+
+
+@app.get("/admin/api/free/meta")
+async def free_meta(request: Request):
+    """免费资源页顶部的动态摘要：内置数/核对日期/上次检索时间/各源摘要/可更新数。"""
+    g = _admin_guard(request)
+    if g:
+        return g
+    st = store_mod.get_store()
+    cache = st.config.get("free_search_cache") or {}
+    configured = st.settings.get("free_sources_v2") or []
+    cached_by_id = {s.get("id") or s.get("url"): s for s in (cache.get("sources") or [])}
+    cached_by_url = {s.get("url"): s for s in (cache.get("sources") or [])}
+    sources_meta = []
+    latest_src_date = ""
+    for s in configured:
+        if not isinstance(s, dict):
+            continue
+        c = cached_by_id.get(s.get("id")) or cached_by_url.get(s.get("url")) or {}
+        meta = c.get("meta") or {}
+        src_date = meta.get("latest_checked") or meta.get("repo_updated") or ""
+        if src_date and src_date > latest_src_date:
+            latest_src_date = src_date
+        sources_meta.append({
+            "id": s.get("id", ""), "name": s.get("name", ""), "type": s.get("type", "web"),
+            "url": s.get("url", ""), "enabled": bool(s.get("enabled", True)),
+            "checked": bool(c), "ok": bool(c.get("ok")) if c else False,
+            "item_count": int(c.get("item_count") or 0), "error": c.get("error", "") if c else "",
+            "parser": meta.get("parser", ""), "latest_checked": meta.get("latest_checked", ""),
+            "repo_updated": meta.get("repo_updated", ""), "via_mirror": bool(meta.get("via_mirror")),
+            "fetched_at": int(meta.get("fetched_at") or 0),
+        })
+    last_attempt = int(cache.get("last_attempt_ts") or cache.get("ts") or 0)
+    return {
+        "builtin_count": len(freecatalog.BUILTIN_FREE_CATALOG),
+        "builtin_checked": freecatalog.CHECKED,
+        "custom_count": len(st.config.get("free_custom") or []),
+        "last_attempt_ts": last_attempt,
+        "last_success_ts": int(cache.get("last_success_ts") or 0),
+        "updatable_count": int(cache.get("updatable_count") or 0),
+        "ok_count": int(cache.get("ok_count") or 0),
+        "auto_check": bool(st.settings.get("free_auto_check", True)),
+        "next_auto_ts": (last_attempt + _FREE_AUTO_THROTTLE_SEC) if last_attempt else 0,
+        "latest_source_date": latest_src_date,
+        "has_cache": bool(cache.get("sources")),
+        "sources": sources_meta,
+    }
 
 
 @app.post("/admin/api/free/import")
 async def free_import(request: Request):
-    """把预览勾选的条目导入为自定义条目。"""
+    """把预览勾选的条目导入为自定义条目；body.updates 用于更新已有内置条目（只改白名单字段）。"""
     g = _admin_guard(request)
     if g:
         return g
     st = store_mod.get_store()
     body = await request.json()
     items = body.get("items") or []
-    if not isinstance(items, list) or not items:
-        return JSONResponse({"detail": "没有要导入的条目"}, status_code=400)
+    updates = body.get("updates") or []
+    if not isinstance(items, list):
+        items = []
+    if not isinstance(updates, list):
+        updates = []
+    if not items and not updates:
+        return JSONResponse({"detail": "没有要导入或更新的条目"}, status_code=400)
     existing_names = {e["name"] for e in freecatalog.all_entries(st)}
     created, skipped = [], []
     for it in items[:80]:
@@ -1322,8 +1608,17 @@ async def free_import(request: Request):
             created.append(entry["name"])
         except ValueError as e:
             skipped.append(f"{name}: {e}")
+    updated = freecatalog.apply_overrides(st, updates) if updates else []
+    if updated:
+        cache = st.config.get("free_search_cache")
+        if isinstance(cache, dict):
+            upd_ids = {u.get("id") for u in updates if isinstance(u, dict)}
+            for m in cache.get("merged") or []:
+                if isinstance(m, dict) and m.get("existing_id") in upd_ids:
+                    m.pop("update_candidate", None)
+            cache["updatable_count"] = sum(1 for m in (cache.get("merged") or []) if isinstance(m, dict) and m.get("update_candidate"))
     st.save()
-    return {"created": created, "skipped": skipped}
+    return {"created": created, "skipped": skipped, "updated": updated}
 
 
 @app.delete("/admin/api/free/custom/{eid}")
@@ -1391,15 +1686,26 @@ async def settings_put(request: Request):
     body = await request.json()
     st = store_mod.get_store()
     patch = {}
-    if "free_sources" in body:
+    if "free_sources_v2" in body:
+        raw_v2 = body["free_sources_v2"]
+        if not isinstance(raw_v2, list):
+            return JSONResponse({"detail": "free_sources_v2 需为检索源列表"}, status_code=400)
+        norm, _warns = freesearch.normalize_sources(raw_v2)
+        patch["free_sources_v2"] = norm
+        patch["free_sources"] = freesearch.v2_to_legacy(norm)  # 同步旧字段副本（降级兼容）
+    elif "free_sources" in body:
+        # 旧入口兼容：字符串列表或换行文本 → v2（上限 20，原为 10）
         srcs = body["free_sources"]
         if isinstance(srcs, str):
             srcs = srcs.replace("\r", "\n").split("\n")
         if isinstance(srcs, list):
-            patch["free_sources"] = [s.strip() for s in srcs if s and s.strip()][:10]
+            clean = [s.strip() for s in srcs if isinstance(s, str) and s.strip()][:20]
+            norm, _warns = freesearch.normalize_sources(clean)
+            patch["free_sources_v2"] = norm
+            patch["free_sources"] = freesearch.v2_to_legacy(norm)
     for k in ("port", "host", "auth_required", "default_strategy", "timeout_seconds",
               "connect_timeout", "cooldown_failures", "cooldown_seconds", "autostart",
-              "tray_on_close", "onboarded"):
+              "tray_on_close", "onboarded", "free_auto_check"):
         if k in body:
             patch[k] = body[k]
     if "port" in patch:
@@ -1431,7 +1737,7 @@ async def settings_put(request: Request):
             except (TypeError, ValueError, OverflowError):
                 return JSONResponse({"detail": f"{k} 需为 {lo}-{hi} 之间的数字"}, status_code=400)
             patch[k] = n
-    for k in ("auth_required", "autostart", "tray_on_close", "onboarded"):
+    for k in ("auth_required", "autostart", "tray_on_close", "onboarded", "free_auto_check"):
         if k in patch:
             patch[k] = bool(patch[k])
     if body.get("admin_password") is not None and body["admin_password"] != "":
@@ -1500,13 +1806,36 @@ async def restore_config(request: Request):
     for section in ("channels", "aliases", "api_keys", "free_custom"):
         if isinstance(src.get(section), list):
             st.config[section] = src[section]
+    # C4：free_overrides 不含敏感字段（仅额度/备注/入口/核实日期/类别），脱敏备份中也原样保留并恢复
+    if isinstance(src.get("free_overrides"), dict):
+        clean_ov = {}
+        for eid, ov in src["free_overrides"].items():
+            if not isinstance(eid, str) or not isinstance(ov, dict):
+                continue
+            patch_ov = {}
+            for k in freecatalog.OVERRIDE_FIELDS:
+                if k not in ov or ov[k] in (None, ""):
+                    continue
+                v = str(ov[k]).strip()[:300]
+                if not v or (k == "kind" and v not in freecatalog.KIND_LABELS):
+                    continue
+                patch_ov[k] = v
+            if patch_ov:
+                clean_ov[eid] = patch_ov
+        st.config["free_overrides"] = clean_ov
     if isinstance(src.get("settings"), dict):
         for k in store_mod.DEFAULT_SETTINGS:
             if k in src["settings"]:
                 st.config["settings"][k] = src["settings"][k]
+        # 旧版备份（只有 free_sources、没有 v2）自动迁移
+        if "free_sources_v2" not in src["settings"] and "free_sources" in src["settings"]:
+            st.config["settings"]["free_sources_v2"] = freesearch.legacy_to_v2(src["settings"]["free_sources"])
+        store_mod.sanitize_settings(st.config["settings"])  # 规范化 + 同步旧字段副本
         st.config["settings"].setdefault("onboarded", True)  # 恢复过的环境不再弹向导
     if isinstance(src.get("free_results"), dict):
         st.config["free_results"] = src["free_results"]
+    # 清空检索缓存，让下次打开免费资源页时重新自动检查
+    st.config["free_search_cache"] = {}
     st.save()
     return {
         "ok": True,

@@ -402,6 +402,328 @@ class TestFreesearch(unittest.TestCase):
         self.assertEqual(len(merged[0]["alternatives"]), 1)
 
 
+class TestFreeSourcesV2(unittest.TestCase):
+    """阶段 C：检索源 v2 模型 / GitHub 地址助手 / Markdown 解析 / 日期提取（全部离线夹具）。"""
+
+    def setUp(self):
+        self.patches = inject(make_cfg())
+        from backend import freesearch
+        self.fs = freesearch
+
+    def tearDown(self):
+        release(self.patches)
+
+    def _fixture(self, name):
+        return open(os.path.join(ROOT, "tests", "fixtures", name), encoding="utf-8").read()
+
+    def test_github_url_helpers(self):
+        fs = self.fs
+        raw = "https://raw.githubusercontent.com/o/r/main/README.zh-CN.md"
+        self.assertEqual(fs.to_raw_url("https://github.com/o/r/blob/main/README.zh-CN.md"), raw)
+        self.assertEqual(fs.mirror_url("https://github.com/o/r/blob/main/README.zh-CN.md"),
+                         "https://cdn.jsdelivr.net/gh/o/r@main/README.zh-CN.md")
+        self.assertEqual(fs.to_raw_url("https://github.com/o/r"), "https://raw.githubusercontent.com/o/r/HEAD/README.md")
+        info = fs.parse_github_url("https://cdn.jsdelivr.net/gh/o/r@main/README.zh-CN.md")
+        self.assertEqual(info["raw"], raw)
+        self.assertEqual(fs.guess_source_type(raw), "github")
+        self.assertEqual(fs.guess_source_type("https://aihot.news/free-tokens"), "web")
+        self.assertIsNone(fs.parse_github_url("https://example.com/a"))
+
+    def test_normalize_sources_filters_dedupes_and_caps(self):
+        fs = self.fs
+        raw = [
+            "https://a.example/free",
+            {"url": "ftp://bad.example/x"},
+            {"url": "https://b.example/x", "type": "ftp", "name": "N" * 80},
+            {"url": "https://a.example/free"},  # 重复
+        ] + [f"https://s{i}.example/list" for i in range(30)]
+        norm, warns = fs.normalize_sources(raw)
+        self.assertEqual(len(norm), fs.MAX_FREE_SOURCES)
+        self.assertEqual(len(norm[0]["id"]) <= 40, True)
+        urls = [s["url"] for s in norm]
+        self.assertIn("https://a.example/free", urls)
+        self.assertEqual(len(urls), len(set(urls)))
+        b = [s for s in norm if s["url"] == "https://b.example/x"][0]
+        self.assertEqual(b["type"], "web")       # 未知 type 归 web
+        self.assertEqual(len(b["name"]), 60)     # 名称截断 60
+        self.assertTrue(any("非法" in w for w in warns))
+        self.assertTrue(any("超过上限" in w for w in warns))
+        self.assertTrue(any("未知" in w for w in warns))
+
+    def test_legacy_migration_and_sync(self):
+        fs = self.fs
+        v2 = fs.legacy_to_v2(["https://aihot.news/free-tokens", "https://github.com/o/r/blob/main/README.md"])
+        self.assertEqual([s["type"] for s in v2], ["web", "github"])
+        self.assertEqual(fs.v2_to_legacy(v2), ["https://aihot.news/free-tokens", "https://github.com/o/r/blob/main/README.md"])
+        # 空/非法旧列表回落默认源
+        self.assertEqual(len(fs.legacy_to_v2([])), len(fs.DEFAULT_SOURCES_V2))
+        # 禁用源不写入旧副本
+        v2[0]["enabled"] = False
+        self.assertEqual(fs.v2_to_legacy(v2), ["https://github.com/o/r/blob/main/README.md"])
+
+    def test_sanitize_settings_migrates_and_syncs(self):
+        from backend import store as store_mod
+        # 旧配置（只有 free_sources）→ 自动迁移出 v2，且旧字段与 v2 启用源同步
+        s = {"port": 20128, "host": "127.0.0.1", "default_strategy": "priority",
+             "timeout_seconds": 120, "connect_timeout": 10, "cooldown_failures": 3,
+             "cooldown_seconds": 60, "auth_required": True, "admin_password": "",
+             "free_sources": ["https://custom.example/list"], "autostart": False,
+             "tray_on_close": False, "onboarded": True, "window_geometry": ""}
+        warns = store_mod.sanitize_settings(s)
+        self.assertEqual(warns, [])
+        self.assertEqual(len(s["free_sources_v2"]), 1)
+        self.assertEqual(s["free_sources_v2"][0]["url"], "https://custom.example/list")
+        self.assertEqual(s["free_sources"], ["https://custom.example/list"])
+        self.assertIs(s["free_auto_check"], True)
+        # v2 权威：禁用后旧副本移除；非法条目告警并丢弃
+        s2 = dict(s)
+        s2["free_sources_v2"] = [{"type": "web", "name": "A", "url": "https://a.example/x", "enabled": False},
+                                 {"type": "web", "url": "javascript:alert(1)"}]
+        w2 = store_mod.sanitize_settings(s2)
+        self.assertEqual(s2["free_sources"], [])
+        self.assertEqual(len(s2["free_sources_v2"]), 1)
+        self.assertTrue(any("free_sources_v2" in w for w in w2))
+        # 非列表 v2 回落默认
+        s3 = dict(s)
+        s3["free_sources_v2"] = "oops"
+        w3 = store_mod.sanitize_settings(s3)
+        self.assertEqual(len(s3["free_sources_v2"]), len(self.fs.DEFAULT_SOURCES_V2))
+        self.assertTrue(w3)
+
+    def test_parse_ld_json_merges_all_blocks(self):
+        html = '''<script type="application/ld+json">{"@type":"BreadcrumbList","itemListElement":[{"name":"a"}]}</script>
+        <script type="application/ld+json">{"@type":"CollectionPage","mainEntity":{"itemListElement":[
+          {"item":{"@type":"Offer","name":"A 免费层","url":"https://a.example"}}]}}</script>
+        <script type="application/ld+json">{"@type":"CollectionPage","mainEntity":{"itemListElement":[
+          {"item":{"@type":"Offer","name":"B 免费层","url":"https://b.example"}}]}}</script>'''
+        items = self.fs.parse_ld_json(html)
+        self.assertEqual([it["name"] for it in items], ["A 免费层", "B 免费层"])
+
+    def test_parse_next_data_fallback(self):
+        html = '<script id="__NEXT_DATA__" type="application/json">{"props":{"services":[{"name":"X 免费","url":"https://x.example"}]}}</script>'
+        items = self.fs.parse_next_data(html)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["name"], "X 免费")
+
+    def test_dates_extraction(self):
+        import datetime
+        fs = self.fs
+        today = datetime.date(2026, 12, 30)
+        self.assertEqual(fs.extract_latest_checked("目录数据更新: 2026-12-29 · README", today), "2026-12-29")
+        self.assertEqual(fs.extract_latest_checked("资料最后整理：2026 年 12 月 10 日", today), "2026-12-10")
+        self.assertEqual(fs.extract_latest_checked("> 最近核查：**2026 年 10 月 30 日**", today), "2026-10-30")
+        self.assertEqual(fs.extract_latest_checked("Last checked: **2026-12-10**", today), "2026-12-10")
+        self.assertEqual(fs.extract_latest_checked("12月30日核实", today), "2026-12-30")
+        self.assertEqual(fs.extract_latest_checked("12月31日核实", today), "2025-12-31")  # 跨年回退上一年
+        self.assertEqual(fs.extract_latest_checked("没有日期", today), "")
+
+    def test_aihot_live_fixture(self):
+        import datetime
+        html = self._fixture("free_aihot_live.html")
+        items = self.fs.parse_ld_json(html)
+        self.assertGreaterEqual(len(items), 50)
+        self.assertEqual(self.fs.extract_latest_checked(html, datetime.date(2026, 12, 30)), "2026-12-30")
+        self.assertTrue(all(it["name"] and it["quota"] for it in items))
+
+    def test_jidan_live_fixture(self):
+        html = self._fixture("free_jidan_live.html")
+        items = self.fs.parse_jidan_html(html)
+        self.assertGreaterEqual(len(items), 15)
+        self.assertTrue(any(it["base_url"] for it in items))
+
+    def test_awesome_markdown_fixture(self):
+        import datetime
+        md = self._fixture("free_awesome_zh.md")
+        items = self.fs.parse_markdown_catalog(md, datetime.date(2026, 12, 30))
+        self.assertEqual(len(items), 20)
+        self.assertEqual(self.fs.detect_markdown_style(md), "md-awesome")
+        by = {it["name"]: it for it in items}
+        self.assertIn("NVIDIA NIM", by)
+        nv = by["NVIDIA NIM"]
+        self.assertEqual(nv["base_url"], "https://integrate.api.nvidia.com/v1")
+        self.assertTrue(nv["models"])
+        self.assertTrue(nv["signup"].startswith("https://"))
+        self.assertEqual(nv["checked"], "2026-12-29")
+        self.assertIn("上下文", nv["quota"])
+        self.assertGreaterEqual(len(nv["models"]), 5)
+        for it in items:
+            for key in ("name", "kind", "base_url", "models", "needs_key", "quota", "notes", "signup", "checked"):
+                self.assertIn(key, it)
+        self.assertEqual(by["Google Gemini"]["base_url"], "https://generativelanguage.googleapis.com/v1beta")
+        self.assertEqual(by["Mistral AI"]["kind"], "limited")  # Credits† 标为限时/额度类
+
+    def test_cybird_markdown_fixture(self):
+        import datetime
+        md = self._fixture("free_cybird_zh.md")
+        items = self.fs.parse_markdown_catalog(md, datetime.date(2026, 12, 30))
+        self.assertGreaterEqual(len(items), 15)
+        self.assertEqual(self.fs.detect_markdown_style(md), "md-provider")
+        by = {it["name"]: it for it in items}
+        gem = [v for k, v in by.items() if "Google Gemini" in k][0]
+        self.assertEqual(gem["base_url"], "https://generativelanguage.googleapis.com")
+        self.assertEqual(gem["checked"], "2026-12-10")
+        nv = by.get("NVIDIA NIM") or {}
+        self.assertEqual(nv.get("base_url"), "https://integrate.api.nvidia.com/v1")
+        self.assertFalse(any("已停止服务" in k for k in by))
+        self.assertFalse(any("Pricing" in k for k in by))
+
+    def test_parse_markdown_catalog_unknown_returns_empty(self):
+        self.assertEqual(self.fs.parse_markdown_catalog("# 空白页面\n\n没有表格也没有分段"), [])
+
+
+class TestFreeApiV2(unittest.TestCase):
+    """阶段 C：检索接口缓存/并发锁/自动检查节流/overrides/备份恢复。"""
+
+    def setUp(self):
+        self.cfg = make_cfg(settings_over={"admin_password": ""})
+        self.cfg["free_overrides"] = {}
+        self.cfg["free_search_cache"] = {}
+        self.patches = inject(self.cfg)
+        from backend import store as store_mod
+        fake = store_mod.get_store()
+        def upd(patch):
+            self.cfg["settings"].update(patch)
+            return store_mod.sanitize_settings(self.cfg["settings"])
+        fake.update_settings = upd
+        from fastapi.testclient import TestClient
+        from backend import server
+        self.server = server
+        self.client = TestClient(server.app)
+
+    def tearDown(self):
+        self.client.close()
+        self.server._FREE_INFLIGHT = False
+        release(self.patches)
+
+    def _mock_fetch(self):
+        from backend import freesearch, upstream
+        async def fake_fetch(client, url, source_type=None, with_commit=False):
+            return {
+                "ok": True, "kind": "md",
+                "items": [{"name": "Groq", "kind": "tier", "base_url": "", "models": [], "needs_key": True,
+                           "quota": "新额度 2026-12-30", "notes": "", "signup": "", "checked": "2026-12-30"}],
+                "error": "",
+                "meta": {"status": 200, "bytes": 100, "parser": "md-provider", "item_count": 1,
+                         "latest_checked": "2026-12-30", "via_mirror": False},
+            }
+        async def fake_client():
+            return object()
+        return mock.patch.object(freesearch, "fetch_source", fake_fetch), mock.patch.object(upstream, "get_client", fake_client)
+
+    def test_settings_put_v2_and_legacy_paths(self):
+        r = self.client.put("/admin/api/settings", json={
+            "free_sources_v2": [
+                {"type": "github", "name": "我的清单", "url": "https://github.com/o/r/blob/main/README.zh-CN.md"},
+                {"type": "web", "url": "ftp://bad.example"},
+            ],
+            "free_auto_check": False,
+        })
+        self.assertEqual(r.status_code, 200)
+        v2 = self.cfg["settings"]["free_sources_v2"]
+        self.assertEqual(len(v2), 1)
+        self.assertEqual(v2[0]["type"], "github")
+        self.assertEqual(self.cfg["settings"]["free_sources"], ["https://github.com/o/r/blob/main/README.zh-CN.md"])
+        self.assertIs(self.cfg["settings"]["free_auto_check"], False)
+        # 旧入口：15 个源不再被截断到 10（上限放宽到 20）
+        old = [f"https://s{i}.example/list" for i in range(15)]
+        r2 = self.client.put("/admin/api/settings", json={"free_sources": old})
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(len(self.cfg["settings"]["free_sources_v2"]), 15)
+
+    def test_search_cache_ts_update_candidate_and_import(self):
+        p1, p2 = self._mock_fetch()
+        with p1, p2:
+            r = self.client.post("/admin/api/free/search")
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertEqual(len(data["sources"]), 4)  # 默认 4 源：2 网页 + 2 GitHub
+        self.assertGreaterEqual(data["updatable_count"], 1)
+        self.assertIsNotNone(data["merged"][0]["update_candidate"])
+        cache = self.cfg["free_search_cache"]
+        self.assertGreaterEqual(cache["last_attempt_ts"], cache["manual_last_ts"])
+        self.assertEqual(cache["last_success_ts"], cache["last_attempt_ts"])
+        # 缓存可秒显
+        c = self.client.get("/admin/api/free/cache").json()
+        self.assertTrue(c["cached"])
+        self.assertTrue(c["merged"])
+        # meta 摘要
+        m = self.client.get("/admin/api/free/meta").json()
+        self.assertGreaterEqual(m["builtin_count"], 20)
+        self.assertEqual(m["builtin_checked"], "2026-12-30")
+        self.assertGreaterEqual(m["updatable_count"], 1)
+        self.assertEqual(len(m["sources"]), 4)
+        # 手动检索后自动检查被 24h 节流（不会重复抓）
+        cache_before = cache["last_attempt_ts"]
+        r_auto = self.client.post("/admin/api/free/auto_check")
+        self.assertEqual(r_auto.json().get("skipped"), "fresh")
+        self.assertEqual(self.cfg["free_search_cache"]["last_attempt_ts"], cache_before)
+
+    def test_import_updates_builtin_via_overrides(self):
+        r = self.client.post("/admin/api/free/import", json={"items": [], "updates": [
+            {"id": "free_groq", "quota": "新额度测试", "checked": "2026-12-30", "kind": "tier", "evil": "x"},
+            {"id": "not_exist", "quota": "无效"},
+        ]})
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(len(body["updated"]), 1)
+        self.assertNotIn("evil", self.cfg["free_overrides"]["free_groq"])
+        lst = self.client.get("/admin/api/free/list").json()
+        groq = [e for e in lst if e["id"] == "free_groq"][0]
+        self.assertEqual(groq["quota"], "新额度测试")
+        self.assertEqual(groq["checked"], "2026-12-30")
+        self.assertTrue(groq["overridden"])
+        # 重复更新不会产生重复条目
+        self.assertEqual(len([e for e in lst if e["id"] == "free_groq"]), 1)
+        # 空请求 400
+        r0 = self.client.post("/admin/api/free/import", json={"items": [], "updates": []})
+        self.assertEqual(r0.status_code, 400)
+
+    def test_restore_keeps_overrides_migrates_legacy_and_clears_cache(self):
+        self.cfg["free_search_cache"] = {"ts": 123, "sources": [{"url": "x"}], "merged": []}
+        r = self.client.post("/admin/api/restore", json={
+            "settings": {"admin_password": "", "free_sources": ["https://x.example/list"]},
+            "free_overrides": {"free_groq": {"quota": "恢复的额度", "kind": "tier", "bad_field": "1"}},
+        })
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.cfg["free_overrides"], {"free_groq": {"quota": "恢复的额度", "kind": "tier"}})
+        self.assertEqual(self.cfg["free_search_cache"], {})
+        self.assertEqual(self.cfg["settings"]["free_sources_v2"][0]["url"], "https://x.example/list")
+        self.assertEqual(self.cfg["settings"]["free_sources"], ["https://x.example/list"])
+        lst = self.client.get("/admin/api/free/list").json()
+        self.assertEqual([e for e in lst if e["id"] == "free_groq"][0]["quota"], "恢复的额度")
+
+    def test_inflight_guard_and_auto_check_switch(self):
+        self.server._FREE_INFLIGHT = True
+        r = self.client.post("/admin/api/free/search")
+        self.assertEqual(r.status_code, 409)
+        self.assertIn("进行中", r.json()["detail"])
+        r2 = self.client.post("/admin/api/free/auto_check")
+        self.assertEqual(r2.json().get("busy"), True)
+        self.server._FREE_INFLIGHT = False
+        # 关闭自动检查开关 → 直接跳过
+        self.cfg["settings"]["free_auto_check"] = False
+        self.assertEqual(self.client.post("/admin/api/free/auto_check").json().get("skipped"), "disabled")
+
+    def test_sources_test_endpoint_single_source(self):
+        from backend import freesearch, upstream
+        calls = []
+        async def fake_fetch(client, url, source_type=None, with_commit=False):
+            calls.append((url, source_type))
+            return {"ok": True, "kind": "md", "items": [{"name": "X", "quota": "q"}], "error": "",
+                    "meta": {"status": 200, "parser": "md-provider", "item_count": 1, "latest_checked": "2026-12-29"}}
+        async def fake_client():
+            return object()
+        with mock.patch.object(freesearch, "fetch_source", fake_fetch), mock.patch.object(upstream, "get_client", fake_client):
+            r = self.client.post("/admin/api/free/sources/test", json={"type": "github", "url": "https://github.com/o/r"})
+            bad = self.client.post("/admin/api/free/sources/test", json={"type": "web", "url": "ftp://x"})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json()["ok"])
+        self.assertEqual(r.json()["item_count"], 1)
+        self.assertEqual(calls[0][1], "github")
+        self.assertEqual(bad.status_code, 400)
+        self.assertEqual(self.cfg["free_search_cache"], {})  # 检测不写缓存
+
+
 # ---------------------------------------------------------------- 渠道重排
 
 class TestChannelReorder(unittest.TestCase):

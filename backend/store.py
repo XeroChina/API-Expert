@@ -9,6 +9,8 @@ import sys
 import threading
 import time
 
+from . import freesearch as _fs
+
 LOCK = threading.RLock()
 
 # ---------------------------------------------------------------- 数据目录
@@ -123,7 +125,9 @@ DEFAULT_SETTINGS = {
     "cooldown_seconds": 60,
     "autostart": False,
     "tray_on_close": False,  # 关闭主窗口时驻留托盘（默认直接退出）
-    "free_sources": ["https://aihot.news/free-tokens", "https://jidan.si/deals/free-api"],  # 免费资源检索源
+    "free_sources": ["https://aihot.news/free-tokens", "https://jidan.si/deals/free-api"],  # 旧版检索源（v2 启用源的同步副本，供降级兼容）
+    "free_sources_v2": [dict(s) for s in _fs.DEFAULT_SOURCES_V2],  # 免费资源检索源（v2：{id,type,name,url,enabled}，两类）
+    "free_auto_check": True,  # 打开免费资源页时，距上次检索 >24h 自动静默检查一次（只更新缓存）
     "window_geometry": "",  # 主窗口几何 "WxH+X+Y"（空=首次居中）
     "onboarded": False,  # 是否已完成首次引导向导
 }
@@ -131,8 +135,11 @@ DEFAULT_SETTINGS = {
 
 def _default_config() -> dict:
     from . import keys as keys_mod
+    settings = dict(DEFAULT_SETTINGS)
+    settings["free_sources_v2"] = [dict(s) for s in DEFAULT_SETTINGS["free_sources_v2"]]
+    settings["free_sources"] = list(DEFAULT_SETTINGS["free_sources"])
     return {
-        "settings": dict(DEFAULT_SETTINGS),
+        "settings": settings,
         "channels": [],
         "aliases": [],
         "api_keys": [
@@ -206,15 +213,43 @@ def sanitize_settings(settings: dict) -> list[str]:
     for key in ("auth_required", "autostart", "tray_on_close", "onboarded"):
         if not isinstance(settings.get(key), bool):
             revert(key, "需为 true/false")
+    # free_auto_check：缺失/None 静默默认 True（兼容旧配置与部分字典）；类型错误才告警回落
+    if settings.get("free_auto_check") is None:
+        settings["free_auto_check"] = True
+    elif not isinstance(settings.get("free_auto_check"), bool):
+        revert("free_auto_check", "需为 true/false")
 
     # 管理员口令必须为字符串
     if not isinstance(settings.get("admin_password"), str):
         revert("admin_password", "需为字符串")
 
-    # free_sources 必须为字符串列表
-    fs = settings.get("free_sources")
-    if not isinstance(fs, list) or not all(isinstance(x, str) for x in fs):
+    # free_sources 必须为字符串列表（旧字段，v2 的同步副本，下方会用 v2 覆盖）
+    legacy = settings.get("free_sources")
+    if not isinstance(legacy, list) or not all(isinstance(x, str) for x in legacy):
         revert("free_sources", "需为网址列表")
+        legacy = settings.get("free_sources")
+
+    # free_sources_v2：检索源 v2 列表；缺失/None 静默补默认（兼容旧配置与部分字典）
+    v2 = settings.get("free_sources_v2")
+    if v2 is None:
+        if isinstance(legacy, list) and legacy:
+            v2, _w = _fs.normalize_sources(legacy)
+            settings["free_sources_v2"] = v2 if v2 else _fs.default_sources_v2()
+        else:
+            settings["free_sources_v2"] = _fs.default_sources_v2()
+    elif not isinstance(v2, list):
+        revert("free_sources_v2", "需为检索源列表")
+        settings["free_sources_v2"] = _fs.default_sources_v2()
+    else:
+        norm, swarns = _fs.normalize_sources(v2)
+        for w in swarns:
+            warns.append(f"设置项 free_sources_v2：{w}")
+        settings["free_sources_v2"] = norm
+    # 同步副本：旧版 free_sources = v2 中启用源的 URL 列表（降级到 1.1.x 同口径可读）
+    try:
+        settings["free_sources"] = _fs.v2_to_legacy(settings["free_sources_v2"])
+    except Exception:
+        pass
 
     # window_geometry：空字符串或 "WxH+X+Y" 形式；缺失/None 静默补空（兼容旧配置与部分字典）
     wg = settings.get("window_geometry")
@@ -262,8 +297,16 @@ class Store:
             cfg = _default_config()
         # 合并缺失的默认设置
         cfg.setdefault("settings", {})
+        # 旧配置迁移：v2 缺失时按旧 free_sources 生成 v2（幂等；旧字段随后由 sanitize 同步覆盖）
+        if "free_sources_v2" not in cfg["settings"]:
+            legacy = cfg["settings"].get("free_sources")
+            if isinstance(legacy, list) and all(isinstance(x, str) for x in legacy):
+                cfg["settings"]["free_sources_v2"] = _fs.legacy_to_v2(legacy)
         for k, v in DEFAULT_SETTINGS.items():
-            cfg["settings"].setdefault(k, v)
+            if k == "free_sources_v2" and k not in cfg["settings"]:
+                cfg["settings"][k] = [dict(s) for s in v]
+            else:
+                cfg["settings"].setdefault(k, v)
         # F1：类型/范围校验（手改 config.json 写错也不会崩溃，自动回落默认并告警）
         for w in sanitize_settings(cfg["settings"]):
             print(f"[config] {w}", file=sys.stderr)

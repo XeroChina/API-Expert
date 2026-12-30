@@ -59,7 +59,11 @@ async function api(path, opts = {}) {
     });
     if (resp.status === 401) { showLogin(); throw new Error("需要登录"); }
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+    if (!resp.ok) {
+      const err = new Error(data.detail || `HTTP ${resp.status}`);
+      err.status = resp.status;
+      throw err;
+    }
     return data;
   } catch (e) {
     if (e && e.name === "AbortError") {
@@ -864,6 +868,12 @@ function cleanSearchItem(it) {
   };
 }
 
+function srcTypeTag(it) {
+  if (it.source_type === "github") return '<span class="tag kind-tag">GitHub 订阅</span>';
+  if (it.source_type === "web") return '<span class="tag dim">网页</span>';
+  return "";
+}
+
 function searchItemHTML(it, showAlts) {
   const kindLabel = KIND_LABEL[it.kind] || it.kind;
   const isPoints = it.kind === "points";
@@ -878,18 +888,61 @@ function searchItemHTML(it, showAlts) {
   return `<label class="search-item">
     <input type="checkbox" class="search-check" data-item='${esc(JSON.stringify(cleanSearchItem(it)))}' ${checked}>
     <div class="min-w-0">
-      <b>${esc(it.name)}</b> <span class="tag kind-${it.kind}">${kindLabel}</span> ${existingTag} ${addTag}${fromN}
+      <b>${esc(it.name)}</b> <span class="tag kind-${it.kind}">${kindLabel}</span> ${srcTypeTag(it)} ${existingTag} ${addTag}${fromN}
       <div class="muted">🎁 ${esc(it.quota || "-")}${it.checked ? ` · ${esc(it.checked)}` : ""}</div>
       ${signup}${alts}
     </div>
   </label>`;
 }
 
+function sourceInfoLine(src) {
+  if (!src.ok) return `— ❌ ${esc(src.error || "抓取失败")}${src.meta && src.meta.status ? `（HTTP ${src.meta.status}）` : ""}`;
+  const m = src.meta || {};
+  const parts = [`解析出 ${(src.items || []).length} 条`];
+  if (m.parser) parts.push(`解析方式: ${esc(m.parser)}${m.via_mirror ? "（经镜像获取）" : ""}`);
+  const date = m.latest_checked || m.repo_updated || "";
+  if (date) parts.push(`源更新日期: ${esc(date)}`);
+  if (m.bytes) parts.push(`${Math.max(1, Math.round(m.bytes / 1024))} KB`);
+  return `（${parts.join(" · ")}）`;
+}
+
+function updateLabelText(u) {
+  const names = { quota: "额度", checked: "核对日期", signup: "入口", kind: "类别" };
+  return Object.keys(u.new || {}).map((k) => {
+    const ov = u.old ? (u.old[k] ?? "-") : "-";
+    const nv = u.new[k] ?? "";
+    return `${names[k] || k}: <span class="dim">${esc(String(ov).slice(0, 90))}</span> → <b>${esc(String(nv).slice(0, 90))}</b>`;
+  }).join("；");
+}
+
+function renderUpdatesBlock(r) {
+  const box = $("#search-updates");
+  if (!box) return;
+  const seen = new Set();
+  const rows = [];
+  for (const it of (r.merged || [])) {
+    const u = it.update_candidate;
+    if (!u || seen.has(u.id)) continue;
+    seen.add(u.id);
+    const payload = Object.assign({ id: u.id }, u.new || {});
+    rows.push(`<label class="search-item update-row">
+      <input type="checkbox" class="update-check" data-update='${esc(JSON.stringify(payload))}'>
+      <div class="min-w-0"><b>🔄 更新已有：${esc(u.name)}</b> <span class="tag kind-tag">可更新</span>
+      <div class="muted">${updateLabelText(u)}</div>
+      <div class="dim">默认不勾选；勾选后点「导入所选」只更新该条目的额度/日期等字段，不会新建重复条目。</div></div>
+    </label>`);
+  }
+  box.innerHTML = rows.length
+    ? `<div class="muted" style="margin-bottom:6px">发现 ${rows.length} 条已有条目可更新（需手动勾选并确认才会写入）：</div>${rows.join("")}`
+    : "";
+}
+
 function renderSearchMerged(r) {
   const merged = r.merged || [];
   const addable = merged.filter((it) => it.kind !== "points" && it.base_url).length;
+  const updN = new Set(merged.filter((it) => it.update_candidate).map((it) => it.update_candidate.id)).size;
   $("#search-summary").textContent = merged.length
-    ? `去重后 ${merged.length} 条，其中可直接加渠道 ${addable} 条；产品内积分已排到末尾并默认不勾选。`
+    ? `去重后 ${merged.length} 条，其中可直接加渠道 ${addable} 条` + (updN ? `，可更新已有 ${updN} 条` : "") + "；产品内积分已排到末尾并默认不勾选。"
     : "没有解析到任何条目";
   $("#search-results").innerHTML = merged.map((it) => searchItemHTML(it, true)).join("") || '<div class="empty">没有解析到任何条目</div>';
   $("#search-import").disabled = merged.length === 0;
@@ -899,7 +952,8 @@ function renderSearchAll(r) {
   let html = "";
   let total = 0, dup = 0;
   for (const src of r.sources) {
-    html += `<div class="search-source">${src.ok ? "✅" : "❌"} ${esc(src.url)} ${src.ok ? `（解析出 ${src.items.length} 条）` : `— ${esc(src.error || "")}`}</div>`;
+    const label = src.type === "github" ? "🐙" : "📄";
+    html += `<div class="search-source">${src.ok ? "✅" : "❌"} ${label} ${esc(src.name || "")} <span class="muted">${esc(src.url)}</span> ${src.ok ? sourceInfoLine(src) : sourceInfoLine(src)}</div>`;
     if (!src.ok) continue;
     for (const it of src.items) {
       total++;
@@ -915,6 +969,7 @@ function renderSearchAll(r) {
 function renderSearchResults() {
   const r = window._searchResult;
   if (!r) return;
+  renderUpdatesBlock(r);
   if (searchTab === "merged") renderSearchMerged(r);
   else renderSearchAll(r);
   $$("#search-tabs .search-tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === searchTab));
@@ -927,36 +982,61 @@ $("#search-tabs").addEventListener("click", (e) => {
   renderSearchResults();
 });
 
-$("#btn-free-search").addEventListener("click", async () => {
+async function openFreeSearchModal() {
   $("#modal-free-search").classList.remove("hidden");
-  $("#search-progress").textContent = "正在抓取源页面，最多约 30 秒…";
+  $("#search-progress").textContent = "正在获取上次缓存并抓取最新源页面（最多约 30 秒）…";
+  $("#search-updates").innerHTML = "";
   $("#search-results").innerHTML = "";
   $("#search-summary").textContent = "";
   const btn = $("#search-import");
   btn.disabled = true;
   searchTab = "merged";
+  window._searchResult = null;
+  $$("#search-tabs .search-tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === "merged"));
+  // 1) 有缓存先秒显
   try {
-    const r = await api("/free/search", { method: "POST" });
+    const c = await api("/free/cache");
+    if (c && c.cached) {
+      window._searchResult = c;
+      renderSearchResults();
+      btn.disabled = !(c.merged || []).length;
+      $("#search-progress").textContent = `已秒显上次检索结果（${timeAgo(c.ts)}），正在后台刷新最新…`;
+    }
+  } catch (e) { /* 忽略缓存读取失败，直接抓取 */ }
+  // 2) 后台强制刷新（服务端在途时返回 409，沿用缓存）
+  try {
+    const r = await api("/free/search", { method: "POST", timeout: 70000 });
     window._searchResult = r;
     renderSearchResults();
+    $("#search-progress").textContent = `刚刚完成检索（${timeAgo(r.ts)}）` + (r.updatable_count ? `，发现 ${r.updatable_count} 条可更新已有条目` : "");
+    refreshFreeMeta().catch(() => {});
   } catch (e) {
-    $("#search-progress").textContent = "检索失败：" + e.message;
-    btn.disabled = true;
-  } finally {
-    $("#search-progress").textContent = "";
+    const msg = e.status === 409 ? "已有检索进行中，请稍候…（已显示上次缓存）" : "检索失败：" + e.message;
+    $("#search-progress").textContent = msg;
+    if (!window._searchResult) btn.disabled = true;
   }
-});
+}
+$("#btn-free-search").addEventListener("click", openFreeSearchModal);
 
 $("#search-cancel").addEventListener("click", () => $("#modal-free-search").classList.add("hidden"));
 $("#search-import").addEventListener("click", async () => {
+  const btn = $("#search-import");
   const items = $$("#search-results .search-check:checked").map((cb) => JSON.parse(cb.dataset.item));
-  if (!items.length) return toast("没有勾选任何条目", "err");
+  const updates = $$("#search-updates .update-check:checked").map((cb) => JSON.parse(cb.dataset.update));
+  if (!items.length && !updates.length) return toast("没有勾选任何条目或更新", "err");
+  btn.disabled = true;
   try {
-    const r = await api("/free/import", { method: "POST", body: { items } });
+    const body = { items };
+    if (updates.length) body.updates = updates;
+    const r = await api("/free/import", { method: "POST", body });
     $("#modal-free-search").classList.add("hidden");
-    toast(`已导入 ${r.created.length} 条到自定义条目` + (r.skipped.length ? `，跳过 ${r.skipped.length} 条` : ""));
+    const parts = [`导入 ${(r.created || []).length} 条`];
+    if (updates.length) parts.push(`更新已有 ${(r.updated || []).length} 条`);
+    if ((r.skipped || []).length) parts.push(`跳过 ${r.skipped.length} 条`);
+    toast(parts.join("，"));
     loadFree();
   } catch (e) { toast("导入失败：" + e.message, "err"); }
+  finally { btn.disabled = false; }
 });
 
 /* ---------------- 渠道模型获取/验证 ---------------- */
@@ -1268,22 +1348,83 @@ function freeResultHTML(r) {
 
 const KIND_LABEL = { tier: "免费层", limited: "限时免费", keyless: "免 Key 公益", points: "产品内积分" };
 
+let FREE_META = null;
+let freeAutoInFlight = false;
+
+async function refreshFreeMeta() {
+  const m = await api("/free/meta");
+  FREE_META = m;
+  const line = $("#free-meta-line");
+  if (line) {
+    const parts = [`内置 ${m.builtin_count} 条（目录核对于 ${m.builtin_checked}）`];
+    if (m.custom_count) parts.push(`自定义 ${m.custom_count} 条`);
+    if (m.last_attempt_ts) parts.push(`上次在线检索：${timeAgo(m.last_attempt_ts)}`);
+    if (m.latest_source_date) parts.push(`源页面最新更新：${m.latest_source_date}`);
+    line.textContent = parts.join(" · ");
+  }
+  const extra = $("#free-meta-extra");
+  if (extra) {
+    extra.innerHTML = "";
+    if (m.updatable_count > 0) {
+      const b = document.createElement("button");
+      b.className = "btn small accent-cyan";
+      b.textContent = `🔄 有 ${m.updatable_count} 条可更新`;
+      b.title = "点开在线检索，勾选「更新已有」后确认才写入目录";
+      b.addEventListener("click", openFreeSearchModal);
+      extra.appendChild(b);
+    }
+    const info = document.createElement("span");
+    info.className = "muted";
+    if (!m.auto_check) info.textContent = "自动检查已关闭（可在设置页开启）";
+    else if (m.next_auto_ts) info.textContent = `下次自动检查：${new Date(m.next_auto_ts * 1000).toLocaleString()}（只更新缓存，不改目录）`;
+    else info.textContent = "24 小时自动检查已开启（只更新缓存，不改目录）";
+    extra.appendChild(info);
+  }
+  return m;
+}
+
+// C5：打开免费资源页时若距上次检索 >24h，后台静默检查一次
+function maybeAutoCheckFree(m) {
+  if (freeAutoInFlight || !m || !m.auto_check) return;
+  const now = Math.floor(Date.now() / 1000);
+  const last = m.last_attempt_ts || 0;
+  if (last && now - last < 86400) return;
+  if (m.next_auto_ts && now < m.next_auto_ts) return;
+  let localTs = 0;
+  try { localTs = Number(localStorage.getItem("zj_free_auto_ts") || 0); } catch (e) {}
+  if (localTs && now - localTs < 600) return; // 多标签页/快速切换视图的本地防抖（10 分钟）
+  freeAutoInFlight = true;
+  try { localStorage.setItem("zj_free_auto_ts", String(now)); } catch (e) {}
+  api("/free/auto_check", { method: "POST", timeout: 70000 })
+    .then((r) => {
+      if (!r || r.busy || r.skipped) return;
+      if (r.updatable_count > 0) {
+        toast(`自动检查完成：发现 ${r.updatable_count} 条可更新（未改目录，可点「在线检索」确认）`);
+      }
+      refreshFreeMeta().catch(() => {});
+    })
+    .catch(() => {})
+    .finally(() => { freeAutoInFlight = false; });
+}
+
 async function loadFree() {
   FREE = await api("/free/list");
   FREE_CATALOG_CACHE = FREE;
   const okCount = FREE.filter((e) => e.result && e.result.ok).length;
-  $("#free-summary").textContent = FREE.length ? `共 ${FREE.length} 条，最近测速通过 ${okCount} 条。` : "";
+  const sumEl = $("#free-summary");
+  if (sumEl) sumEl.textContent = FREE.length ? `共 ${FREE.length} 条，最近测速通过 ${okCount} 条。` : "";
   $("#free-list").innerHTML = FREE.map((e) => {
     const kindTag = `<span class="tag kind-${e.kind}">${KIND_LABEL[e.kind] || "免费层"}</span>`;
     const keyTag = e.needs_key ? '<span class="tag">需注册 Key</span>' : '<span class="tag kind-keyless">免 Key</span>';
     const customTag = e.custom ? '<span class="tag kind-tag">自定义</span>' : "";
+    const updTag = e.overridden ? '<span class="tag kind-keyless" title="由在线检索的「更新已有条目」写入">已在线更新</span>' : "";
     const checked = `<span class="dim">额度核对：${esc(e.checked || "-")}</span>`;
     const signup = e.signup ? `<a class="free-link" href="${esc(e.signup)}" target="_blank" rel="noopener">官网/注册 ↗</a>` : "";
     const keyInput = e.needs_key && e.base_url
       ? `<input type="password" class="free-key" data-id="${e.id}" placeholder="粘贴 API Key（留空只测地址可达）">` : "";
     return `<div class="panel free-card" data-id="${e.id}">
       <div class="free-head">
-        <b>${esc(e.name)}</b> ${kindTag} ${keyTag} ${customTag}
+        <b>${esc(e.name)}</b> ${kindTag} ${keyTag} ${customTag} ${updTag}
         <span class="spacer"></span>
         ${signup}
         <button class="btn small" onclick="freeTest('${e.id}')">测试</button>
@@ -1298,6 +1439,10 @@ async function loadFree() {
       ${freeResultHTML(e.result)}
     </div>`;
   }).join("") || '<div class="empty">目录为空</div>';
+  try {
+    const m = await refreshFreeMeta();
+    maybeAutoCheckFree(m);
+  } catch (e) { /* 摘要加载失败不影响目录展示 */ }
 }
 
 async function freeTest(id) {
@@ -1395,6 +1540,120 @@ window.freeDelCustom = async (id) => {
 window.freeTest = freeTest;
 window.freeAddChannel = freeAddChannel;
 
+/* ---------------- 设置：免费资源检索源管理（C1：网页类 / GitHub 订阅类） ---------------- */
+
+const DEFAULT_FREE_SOURCES_V2 = [
+  { id: "web_aihot", type: "web", name: "AIHOT 免费 Token 聚合", url: "https://aihot.news/free-tokens", enabled: true },
+  { id: "web_jidan", type: "web", name: "赛博鸡蛋 免费 API 表格", url: "https://jidan.si/deals/free-api", enabled: true },
+  { id: "gh_awesome_freellm", type: "github", name: "awesome-freellm-apis 中文清单（每日同步）", url: "https://raw.githubusercontent.com/open-free-llm-api/awesome-freellm-apis/main/README.zh-CN.md", enabled: true },
+  { id: "gh_cybird_free_llm", type: "github", name: "FREE-LLM-API-Provider 清单（带接口地址）", url: "https://raw.githubusercontent.com/CYBIRD-D/FREE-LLM-API-Provider/main/README.zh-CN.md", enabled: true },
+];
+let FREE_SOURCES = [];   // 设置页编辑态的 v2 检索源列表
+let SRC_STATUS = {};     // url -> {ok, text} 检测/上次缓存状态
+
+function srcTypeLabel(t) { return t === "github" ? "GitHub 订阅" : "网页"; }
+
+function renderSourceList() {
+  for (const type of ["web", "github"]) {
+    const box = $(type === "web" ? "#src-list-web" : "#src-list-github");
+    if (!box) continue;
+    const rows = FREE_SOURCES.map((s, idx) => ({ s, idx })).filter((x) => (x.s.type === type));
+    box.innerHTML = rows.map(({ s, idx }) => {
+      const st = SRC_STATUS[s.url];
+      const badge = st
+        ? `<span class="src-badge ${st.ok ? "ok" : "err"}" title="${esc(st.text)}">${esc(st.text)}</span>`
+        : '<span class="src-badge idle">未检测</span>';
+      return `<div class="src-row" data-idx="${idx}">
+        <input type="checkbox" class="src-on" ${s.enabled ? "checked" : ""} title="启用/停用">
+        <div class="src-main"><div class="src-name">${esc(s.name || s.url)}</div>
+        <a class="src-url" href="${esc(s.url)}" target="_blank" rel="noopener" title="${esc(s.url)}">${esc(s.url)}</a></div>
+        ${badge}
+        <button class="btn small src-test" type="button">检测</button>
+        <button class="btn small danger src-del" type="button">删除</button>
+      </div>`;
+    }).join("") || `<div class="muted" style="padding:6px 0">暂无${srcTypeLabel(type)}源；点右上角添加，或点下方「恢复默认源」。</div>`;
+  }
+}
+
+function toggleSrcAddRow(kind, show) {
+  const box = $(kind === "gh" ? "#src-add-gh" : "#src-add-web");
+  if (box) box.classList.toggle("hidden", !show);
+}
+
+function addFreeSource(kind) {
+  const isGh = kind === "github";
+  const nameEl = $(isGh ? "#src-gh-name" : "#src-web-name");
+  const urlEl = $(isGh ? "#src-gh-url" : "#src-web-url");
+  const url = (urlEl.value || "").trim();
+  if (!/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(url)) {
+    $("#src-msg").textContent = "地址需为 http/https 开头的完整网址";
+    return;
+  }
+  if (FREE_SOURCES.some((s) => s.url === url)) { $("#src-msg").textContent = "该地址已在列表中"; return; }
+  if (FREE_SOURCES.length >= 20) { $("#src-msg").textContent = "最多 20 个检索源，请先删除不用的源"; return; }
+  FREE_SOURCES.push({ id: "", type: isGh ? "github" : "web", name: (nameEl.value || "").trim().slice(0, 60), url, enabled: true });
+  nameEl.value = ""; urlEl.value = "";
+  toggleSrcAddRow(isGh ? "gh" : "web", false);
+  $("#src-msg").textContent = "已添加，点「保存设置」后生效";
+  renderSourceList();
+}
+
+$("#free-src-panel")?.addEventListener("change", (e) => {
+  const row = e.target.closest(".src-row");
+  if (!row) return;
+  const idx = Number(row.dataset.idx);
+  if (e.target.classList.contains("src-on") && FREE_SOURCES[idx]) {
+    FREE_SOURCES[idx].enabled = e.target.checked;
+    $("#src-msg").textContent = "已修改启用状态，点「保存设置」后生效";
+  }
+});
+
+$("#free-src-panel")?.addEventListener("click", async (e) => {
+  const row = e.target.closest(".src-row");
+  if (!row) return;
+  const idx = Number(row.dataset.idx);
+  const s = FREE_SOURCES[idx];
+  if (!s) return;
+  if (e.target.closest(".src-del")) {
+    FREE_SOURCES.splice(idx, 1);
+    renderSourceList();
+    $("#src-msg").textContent = "已删除，点「保存设置」后生效";
+    return;
+  }
+  const testBtn = e.target.closest(".src-test");
+  if (testBtn) {
+    testBtn.disabled = true;
+    testBtn.textContent = "检测中…";
+    $("#src-msg").textContent = `正在检测：${s.name || s.url}…`;
+    try {
+      const r = await api("/free/sources/test", { method: "POST", body: { type: s.type, name: s.name, url: s.url }, timeout: 60000 });
+      const m = r.meta || {};
+      const date = m.latest_checked || m.repo_updated || "";
+      SRC_STATUS[s.url] = r.ok
+        ? { ok: true, text: `✅ ${r.item_count} 条 · ${m.parser || r.kind || ""}${m.via_mirror ? " · 镜像" : ""}${date ? " · " + date : ""}` }
+        : { ok: false, text: `❌ ${r.error || "失败"}` };
+      $("#src-msg").textContent = r.ok ? `检测通过：解析出 ${r.item_count} 条${r.sample && r.sample.length ? "（如：" + r.sample.slice(0, 3).join("、") + "）" : ""}` : `检测失败：${r.error || "未知原因"}`;
+    } catch (err) {
+      SRC_STATUS[s.url] = { ok: false, text: `❌ ${err.message}` };
+      $("#src-msg").textContent = "检测失败：" + err.message;
+    }
+    renderSourceList();
+  }
+});
+
+$("#btn-src-add-web")?.addEventListener("click", () => toggleSrcAddRow("web", $("#src-add-web").classList.contains("hidden")));
+$("#btn-src-add-gh")?.addEventListener("click", () => toggleSrcAddRow("gh", $("#src-add-gh").classList.contains("hidden")));
+$("#src-web-cancel")?.addEventListener("click", () => toggleSrcAddRow("web", false));
+$("#src-gh-cancel")?.addEventListener("click", () => toggleSrcAddRow("gh", false));
+$("#src-web-ok")?.addEventListener("click", () => addFreeSource("web"));
+$("#src-gh-ok")?.addEventListener("click", () => addFreeSource("github"));
+$("#btn-src-reset")?.addEventListener("click", () => {
+  if (!confirm("恢复默认的 4 个检索源（2 个网页 + 2 个 GitHub 订阅）？当前自定义源将被替换，点「保存设置」后生效。")) return;
+  FREE_SOURCES = DEFAULT_FREE_SOURCES_V2.map((s) => Object.assign({}, s));
+  renderSourceList();
+  $("#src-msg").textContent = "已恢复默认源，点「保存设置」后生效";
+});
+
 /* ---------------- 设置 ---------------- */
 
 async function loadSettings() {
@@ -1408,8 +1667,22 @@ async function loadSettings() {
   $("#set-ctimeout").value = s.connect_timeout;
   $("#set-cool-fails").value = s.cooldown_failures;
   $("#set-cool-sec").value = s.cooldown_seconds;
-  $("#set-sources").value = (s.free_sources || []).join("\n");
+  $("#set-free-auto").checked = s.free_auto_check !== false;
+  FREE_SOURCES = (s.free_sources_v2 || []).map((x) => Object.assign({}, x));
+  $("#src-msg").textContent = "";
+  renderSourceList();
   $("#gw-url").textContent = `${location.protocol}//${s.host === "0.0.0.0" ? location.hostname : s.host}:${s.port}/v1`;
+  // 用最近一次检索缓存的状态预填每个源的徽标（不联网）
+  api("/free/meta").then((m) => {
+    for (const sm of (m.sources || [])) {
+      if (SRC_STATUS[sm.url] || !sm.checked) continue;
+      const date = sm.latest_checked || sm.repo_updated || "";
+      SRC_STATUS[sm.url] = sm.ok
+        ? { ok: true, text: `上次: ${sm.item_count} 条 · ${sm.parser || ""}${date ? " · " + date : ""}` }
+        : { ok: false, text: `上次失败: ${sm.error || "未知"}` };
+    }
+    renderSourceList();
+  }).catch(() => {});
 }
 
 $("#btn-clear-pwd").addEventListener("click", async () => {
@@ -1457,7 +1730,8 @@ $("#btn-save-settings").addEventListener("click", async () => {
     auth_required: $("#set-auth").checked,
     autostart: $("#set-autostart").checked,
     tray_on_close: $("#set-tray").checked,
-    free_sources: $("#set-sources").value,
+    free_sources_v2: FREE_SOURCES,
+    free_auto_check: $("#set-free-auto").checked,
     timeout_seconds: +$("#set-timeout").value,
     connect_timeout: +$("#set-ctimeout").value,
     cooldown_failures: +$("#set-cool-fails").value,

@@ -6,7 +6,7 @@
 kind: "tier"=大厂免费层 | "limited"=限时免费/限免 | "keyless"=免Key公益
 """
 
-CHECKED = "2026-11-28"
+CHECKED = "2026-12-30"
 
 # needs_key=True  → 必须注册 API Key；未填 Key 时测试仅探测地址可达性
 # needs_key=False → 免 Key 公益接口，直接真实调用测试
@@ -238,6 +238,91 @@ BUILTIN_FREE_CATALOG = [
         "signup": "https://mimo.mi.com/docs/zh-CN/price/pay-as-you-go",
         "checked": CHECKED,
     },
+    # ============ 2026-12-30 按实测清单补充（来源：GitHub 免费 API 清单，额度以官网为准） ============
+    {
+        "id": "free_amd_radeon",
+        "kind": "limited",
+        "name": "AMD Radeon Cloud Token Factory（中国站）",
+        "base_url": "https://developer.amd.com.cn/radeon/api/v1",
+        "models": ["DeepSeek-V4-Flash", "DeepSeek-V4.1-Flash"],
+        "needs_key": True,
+        "quota": "每日北京时间 00:00（UTC+8）重置的共享模型推理额度（以 pts 计量，非一次性体验金）；常见约 20 RPM/账号、每 Key 约 8 并发",
+        "notes": "不同账号 pts/天额度可能不同且会调整，以控制台模型卡为准；同时支持兼容 Anthropic Messages 的接口",
+        "signup": "https://developer.amd.com.cn/radeon/tokenfactory",
+        "checked": CHECKED,
+    },
+    {
+        "id": "free_cohere",
+        "kind": "tier",
+        "name": "Cohere（Trial 免费层）",
+        "base_url": "https://api.cohere.com/v2",
+        "models": ["command-r7b-arabic", "command-r", "command-r7b", "command-a-218b", "command-a-111b"],
+        "needs_key": True,
+        "quota": "Trial Key 免费层（约 20 RPM，按月额度）；256K 上下文；清单收录约 10 个免费模型",
+        "notes": "来源：awesome-freellm-apis 清单（2026-12-29 核对）；另提供 https://api.cohere.ai/compatibility 兼容接口",
+        "signup": "https://dashboard.cohere.com/api-keys",
+        "checked": CHECKED,
+    },
+    {
+        "id": "free_opencode",
+        "kind": "tier",
+        "name": "OpenCode Zen（免费模型）",
+        "base_url": "https://opencode.ai/zen/v1",
+        "models": ["flint-v1.1-free", "muse-ember-1.1-free", "mimo-v2.6-flash-free", "deepseek-v4.1-flash-free", "iceman-free"],
+        "needs_key": True,
+        "quota": "免信用卡注册，约 9 个标注 free 的模型，1M 上下文（以官方列表为准）",
+        "notes": "来源：awesome-freellm-apis 清单（2026-12-29 核对）；限速见官方模型页",
+        "signup": "https://opencode.ai/auth",
+        "checked": CHECKED,
+    },
+    {
+        "id": "free_kilo",
+        "kind": "tier",
+        "name": "Kilo Code（免费模型网关）",
+        "base_url": "https://api.kilo.ai/api/gateway",
+        "models": ["recursive/flint-v1.0:free", "xingchen-agi/xing4.0-29b-a4b:free", "nvidia/nemotron-3.5-super-vl:free", "stealth/glyph-cluster"],
+        "needs_key": True,
+        "quota": "免信用卡注册；免费模型约 16 个，模型页标称约 200 次/小时、1M 上下文",
+        "notes": "来源：awesome-freellm-apis 清单（2026-12-29 核对）；带 :free 后缀的模型才免费",
+        "signup": "https://app.kilo.ai/profile",
+        "checked": CHECKED,
+    },
+    {
+        "id": "free_ovhcloud",
+        "kind": "tier",
+        "name": "OVHcloud AI Endpoints（匿名免费）",
+        "base_url": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
+        "models": ["qwen3.8-27b", "qwen3.6-27b", "qwen3.5-397b-a17b", "gpt-oss-120b"],
+        "needs_key": True,
+        "quota": "免信用卡注册，约 8 个免费模型；匿名调用约 2 RPM，262K 上下文",
+        "notes": "来源：awesome-freellm-apis 清单（2026-12-29 核对）；欧洲节点，国内延迟可能较高",
+        "signup": "https://www.ovhcloud.com/en/public-cloud/ai-endpoints/catalog/",
+        "checked": CHECKED,
+    },
+    {
+        "id": "free_aionlabs",
+        "kind": "tier",
+        "name": "Aion Labs",
+        "base_url": "https://api.aionlabs.ai/v1",
+        "models": ["aion-labs/aion-3.0-mini", "aion-labs/aion-3.0", "aion-labs/aion-rp-llama-3.1-8b"],
+        "needs_key": True,
+        "quota": "免信用卡注册；限速约 15 RPM、每天 2 万 Token（TPD）；128K 上下文",
+        "notes": "来源：awesome-freellm-apis 清单（2026-12-29 核对）",
+        "signup": "https://www.aionlabs.ai/app/api-keys/",
+        "checked": CHECKED,
+    },
+    {
+        "id": "free_llm7",
+        "kind": "tier",
+        "name": "LLM7.io（免 Key 免费聚合）",
+        "base_url": "https://api.llm7.io/v1",
+        "models": ["gemma4:31b", "gpt-oss:20b", "mistral-Nemo-Instruct-2407"],
+        "needs_key": False,
+        "quota": "免信用卡、可匿名使用（免费 Key 仅用于提高限速）；262K 上下文；对照 awesome 清单约 3 个免费模型",
+        "notes": "来源：awesome-freellm-apis 清单（2026-12-29 核对）；第三方公益聚合，稳定性无 SLA 保证",
+        "signup": "https://token.llm7.io",
+        "checked": CHECKED,
+    },
 ]
 
 KIND_LABELS = {
@@ -255,20 +340,74 @@ def builtin_entries() -> list[dict]:
 def _ensure_sections(st) -> None:
     st.config.setdefault("free_custom", [])
     st.config.setdefault("free_results", {})
+    st.config.setdefault("free_overrides", {})
+
+
+# C4：在线检索「更新已有条目」只允许覆盖的字段白名单（不含任何敏感信息）
+OVERRIDE_FIELDS = ("quota", "notes", "signup", "checked", "kind")
 
 
 def all_entries(st) -> list[dict]:
-    """内置 + 自定义条目，附带最近一次测试结果。"""
+    """内置 + 自定义条目，附带最近一次测试结果；内置条目套用 free_overrides 覆盖值。"""
     _ensure_sections(st)
     results = st.config["free_results"]
+    overrides = st.config.get("free_overrides") or {}
+    builtin_ids = {b["id"] for b in BUILTIN_FREE_CATALOG}
     out = []
     for e in builtin_entries() + st.config["free_custom"]:
         item = dict(e)
-        item["custom"] = not any(e["id"] == b["id"] for b in BUILTIN_FREE_CATALOG)
+        item["models"] = list(e.get("models") or [])
+        is_custom = e["id"] not in builtin_ids
+        item["custom"] = is_custom
         item.setdefault("kind", "tier")
+        if not is_custom and isinstance(overrides.get(e["id"]), dict):
+            ov = overrides[e["id"]]
+            changed = False
+            for k in OVERRIDE_FIELDS:
+                if k in ov and ov[k] not in ("", None):
+                    item[k] = ov[k]
+                    changed = True
+            item["overridden"] = changed
+        else:
+            item["overridden"] = False
         item["result"] = results.get(e["id"]) or None
         out.append(item)
     return out
+
+
+def apply_overrides(st, updates: list) -> list[str]:
+    """把在线检索里用户勾选「更新已有」的条目写入 free_overrides（只改白名单字段）。
+    只接受已存在的内置条目 id；返回实际更新的条目名列表。"""
+    _ensure_sections(st)
+    builtin_by_id = {b["id"]: b for b in BUILTIN_FREE_CATALOG}
+    overrides = st.config.setdefault("free_overrides", {})
+    updated = []
+    for up in (updates or [])[:80]:
+        if not isinstance(up, dict):
+            continue
+        eid = str(up.get("id") or "").strip()
+        if eid not in builtin_by_id:
+            continue
+        patch = {}
+        for k in OVERRIDE_FIELDS:
+            if k not in up:
+                continue
+            v = up[k]
+            if v is None:
+                continue
+            v = str(v).strip()
+            if not v:
+                continue
+            if k == "kind" and v not in KIND_LABELS:
+                continue
+            patch[k] = v[:300]
+        if not patch:
+            continue
+        cur = dict(overrides.get(eid) or {})
+        cur.update(patch)
+        overrides[eid] = cur
+        updated.append(builtin_by_id[eid]["name"])
+    return updated
 
 
 def find_entry(st, entry_id: str) -> dict | None:

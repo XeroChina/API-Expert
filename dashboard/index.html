@@ -187,7 +187,8 @@
         </div>
       </div>
       <div class="panel">
-        <p class="muted">内置 19 条已知免费额度服务（核对于 2026-11-28）。点「🌐 在线检索」手动抓取最新免费额度信息并勾选导入；平时不联网。<span id="free-summary"></span></p>
+        <p class="muted" id="free-meta-line">正在加载免费资源目录…</p>
+        <div class="row" id="free-meta-extra" style="margin-top:4px"></div>
       </div>
       <div id="free-list"></div>
     </section>
@@ -201,6 +202,7 @@
           <button type="button" class="search-tab" data-tab="all">📚 全部结果</button>
         </div>
         <div id="search-progress" class="muted" style="margin-bottom:12px">正在抓取源页面…</div>
+        <div id="search-updates"></div>
         <div id="search-results" style="max-height:52vh;overflow-y:auto"></div>
         <div class="modal-foot">
           <span class="muted" id="search-summary"></span>
@@ -293,10 +295,36 @@
           <label>熔断冷却时长（秒）</label><input type="number" id="set-cool-sec" min="5" max="600">
         </div>
       </div>
-      <div class="panel">
+      <div class="panel" id="free-src-panel">
         <h3>免费资源检索源</h3>
-        <p class="muted">「免费资源 → 在线检索」手动触发时抓取的源地址，每行一个（支持 aihot 式网页或 JSON 目录格式）。</p>
-        <textarea id="set-sources" rows="4" style="width:100%" placeholder="https://aihot.news/free-tokens"></textarea>
+        <p class="muted">分两类管理：<b>网页类</b>由内置解析器适配（也支持返回 JSON 的目录接口）；<b>GitHub 订阅类</b>粘贴仓库或文件地址即可（自动转直连地址，失败时自动走 jsDelivr 镜像）。检索时抓取所有已启用的源；下列「检测」只测单个源，不写缓存、不改目录，点「保存设置」后生效。</p>
+        <div class="src-group">
+          <div class="src-group-head"><h4>📄 网页类</h4><button class="btn small" id="btn-src-add-web" type="button">＋ 添加网页源</button></div>
+          <div id="src-add-web" class="src-add-row hidden">
+            <input id="src-web-name" placeholder="名称（可选，如：某某免费 API 清单）">
+            <input id="src-web-url" placeholder="https://example.com/free-api（或 JSON 目录接口）">
+            <button class="btn small primary" id="src-web-ok" type="button">添加</button>
+            <button class="btn small" id="src-web-cancel" type="button">取消</button>
+          </div>
+          <div id="src-list-web" class="src-list"></div>
+        </div>
+        <div class="src-group">
+          <div class="src-group-head"><h4>🐙 GitHub 订阅类</h4><button class="btn small" id="btn-src-add-gh" type="button">＋ 添加 GitHub 订阅</button></div>
+          <div id="src-add-gh" class="src-add-row hidden">
+            <input id="src-gh-name" placeholder="名称（可选，如：某某免费模型清单）">
+            <input id="src-gh-url" placeholder="https://github.com/owner/repo 或 raw.githubusercontent.com/.../README.zh-CN.md">
+            <button class="btn small primary" id="src-gh-ok" type="button">添加</button>
+            <button class="btn small" id="src-gh-cancel" type="button">取消</button>
+          </div>
+          <div id="src-list-github" class="src-list"></div>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <button class="btn small" id="btn-src-reset" type="button">恢复默认源</button>
+          <span class="muted" id="src-msg"></span>
+        </div>
+        <div style="margin-top:10px">
+          <label class="chk"><input type="checkbox" id="set-free-auto"> 打开免费资源页时，若距上次检索 &gt; 24 小时则后台自动检查一次（只更新缓存与「可更新」角标，不会自动改目录）</label>
+        </div>
       </div>
       <div class="row"><button class="btn primary" id="btn-save-settings">保存设置</button><span id="settings-msg" class="muted"></span></div>
       <div class="panel" style="margin-top:16px">
