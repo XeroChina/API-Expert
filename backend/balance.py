@@ -62,14 +62,24 @@ def _parse_openrouter(data: dict) -> dict:
         text = f"{tier} · 已用 ${usage}"
     else:
         text = f"{tier} · 已用 ${usage} · 剩余 ${remain}"
-    return {"ok": True, "text": text}
+    out = {"ok": True, "text": text, "free_tier": bool(d.get("is_free_tier"))}
+    if remain is not None:
+        out["remaining"] = _to_float(remain)
+        out["unit"] = "usd"
+    return out
 
 
 def _parse_deepseek(data: dict) -> dict:
     infos = data.get("balance_infos") or []
     if infos:
         b = infos[0]
-        return {"ok": True, "text": f"余额 {b.get('total_balance')} {b.get('currency', '')}".strip()}
+        out = {"ok": True, "text": f"余额 {b.get('total_balance')} {b.get('currency', '')}".strip()}
+        val = _to_float(b.get("total_balance"))
+        unit = str(b.get("currency") or "").lower()
+        if val is not None and unit in ("cny", "usd"):
+            out["remaining"] = val
+            out["unit"] = unit
+        return out
     return {"ok": True, "text": json.dumps(data, ensure_ascii=False)[:150]}
 
 
@@ -81,5 +91,17 @@ def _parse_siliconflow(data: dict) -> dict:
     if d.get("totalBalance") is not None:
         parts.append(f"总额 ¥{d['totalBalance']}")
     if parts:
-        return {"ok": True, "text": " · ".join(parts)}
+        out = {"ok": True, "text": " · ".join(parts)}
+        val = _to_float(d.get("balance"))
+        if val is not None:
+            out["remaining"] = val
+            out["unit"] = "cny"
+        return out
     return {"ok": True, "text": json.dumps(data, ensure_ascii=False)[:150]}
+
+
+def _to_float(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None

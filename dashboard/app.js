@@ -235,6 +235,9 @@ function chRowHTML(c) {
   const cooling = c.breaker && c.breaker.open_until > Date.now() / 1000
     ? `<span class="status-err">熔断中 ${Math.ceil(c.breaker.open_until - Date.now() / 1000)}s</span>` : "";
   const keyInfo = (c.key_count || 0) > 1 ? `<span class="tag kind-tag">${c.key_count} 把 Key</span>` : "";
+  const qs = c.quota_state;
+  const quotaInfo = qs && qs.quota_type !== "paid"
+    ? `<div class="quota-line ${qs.skipped ? "status-err" : "dim"}">${esc(qs.text)}</div>` : "";
   const moveBtns = reorder
     ? `<button class="btn icon" onclick="moveChannel('${c.id}', -1)" title="上移">↑</button>
        <button class="btn icon" onclick="moveChannel('${c.id}', 1)" title="下移">↓</button>`
@@ -246,7 +249,7 @@ function chRowHTML(c) {
     <td>${c.models.map((m) => `<span class="tag">${esc(m)}</span>`).join("")}</td>
     <td>${editableCell(c.id, "priority", c.priority)}</td>
     <td>${editableCell(c.id, "weight", c.weight)}</td>
-    <td>${online} ${cooling} ${keyInfo}</td>
+    <td>${online} ${cooling} ${keyInfo}${quotaInfo}</td>
     <td class="ops-cell">
       ${moveBtns}
       <div class="ops-menu">
@@ -381,7 +384,7 @@ $("#channel-table tbody").addEventListener("drop", (e) => {
 window.balanceChannel = async (id) => {
   toast("正在查询上游余额…");
   const r = await api(`/channels/${id}/balance`, { method: "POST" });
-  if (r.ok) toast(`💰 ${r.name}: ${r.text}`);
+  if (r.ok) { toast(`💰 ${r.name}: ${r.text}`); loadChannels(); }
   else toast((r.unsupported ? "⚠️ " : "❌ ") + r.text, "err");
 };
 
@@ -438,6 +441,11 @@ function openChannelModal(ch) {
   $("#ch-weight").value = ch ? ch.weight : 1;
   $("#ch-timeout").value = ch && ch.timeout ? ch.timeout : "";
   $("#ch-note").value = ch ? (ch.note || "") : "";
+  const q = (ch && ch.quota) || {};
+  $("#ch-quota-type").value = q.quota_type || "paid";
+  $("#ch-quota-remaining").value = q.remaining == null ? "" : q.remaining;
+  $("#ch-quota-unit").value = q.quota_unit || "tokens";
+  $("#ch-quota-reset").value = q.reset_cycle || "none";
   $("#ch-test-result").textContent = "";
   $("#ch-models-hint").textContent = "";
   $("#ch-model-picker").classList.add("hidden");
@@ -475,6 +483,12 @@ $("#ch-save").addEventListener("click", async () => {
     weight: +$("#ch-weight").value || 1,
     timeout: $("#ch-timeout").value === "" ? null : +$("#ch-timeout").value,
     note: $("#ch-note").value,
+    quota: {
+      quota_type: $("#ch-quota-type").value,
+      remaining: $("#ch-quota-remaining").value === "" ? null : +$("#ch-quota-remaining").value,
+      quota_unit: $("#ch-quota-unit").value,
+      reset_cycle: $("#ch-quota-reset").value,
+    },
     enabled: true,
   };
   try {
@@ -1312,6 +1326,8 @@ function freeAddChannel(id) {
   $("#ch-baseurl").value = e.base_url;
   $("#ch-models").value = e.models.join("\n");
   $("#ch-note").value = `来自免费目录（${e.quota || "额度以官网为准"}）`;
+  const kindMap = { tier: "free_tier", keyless: "keyless", limited: "limited", points: "points" };
+  $("#ch-quota-type").value = kindMap[e.kind] || "paid";
   $("#channel-modal-title").textContent = "从免费目录添加渠道";
   if (!e.needs_key) toast("免 Key 服务：直接点「保存」即可");
 }

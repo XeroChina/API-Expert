@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """FastAPI 服务：/v1/* 聚合代理 + /admin/api/* 管理接口 + 本地面板。"""
+import asyncio
 import hashlib
 import json
 import os
@@ -23,7 +24,7 @@ from . import freesearch
 from . import balance as balance_mod
 from . import quota as quota_mod
 from .presets import PRESETS
-from .router_engine import UpstreamError, breaker, candidates_for, candidates_for_detail, candidates_overview
+from .router_engine import UpstreamError, breaker, candidates_for, candidates_for_detail, candidates_overview, latency
 
 app = FastAPI(title=APP_NAME, version=__version__, docs_url=None, redoc_url=None)
 
@@ -266,6 +267,8 @@ async def _chat_once(payload, model, client_ip, t0):
         return _err_response(f"模型「{model}」没有可路由的渠道，请在面板添加渠道或配置路由规则", 404)
     route_steps = [f"跳过 {s['channel']}：{s['reason']}" for s in skipped]
     st = store_mod.get_store()
+    if st.settings.get("default_strategy") == "race":
+        return await _race_chat_once(st, payload, model, client_ip, t0, candidates, skipped)
     for idx, (channel, target_model) in enumerate(candidates, 1):
         body = await _pick_candidate_payload(payload, channel, target_model)
         key_seq = _channel_key_sequence(st, channel)
@@ -298,6 +301,7 @@ async def _chat_once(payload, model, client_ip, t0):
         if data is None:
             continue
         breaker.record_success(channel["id"])
+        latency.record(channel["id"], latency_ms)
         _mark_key_success(st, channel, used_key or "")
         route_steps.append(f"候选{idx} {channel['name']} 成功")
         usage = _extract_usage(data)
@@ -319,6 +323,218 @@ async def _chat_once(payload, model, client_ip, t0):
     return _err_response("所有候选渠道均失败：" + ("; ".join(errors) or "未知错误"))
 
 
+RACE_MAX = 3  # 竞速时同时发起的候选数（取排序后的前 N 个）
+
+
+class _RaceUnavailable(Exception):
+    """竞速任务内部标记：该候选已失败（原因已写入 errors/route_steps）。"""
+
+
+async def _race_chat_once(st, payload, model, client_ip, t0, candidates, skipped):
+    """D3 并发竞速（非流式）：前 N 个候选同时发出，最先成功返回者胜出，其余取消。
+    落败但已成功返回的候选，上游实际已消耗额度 → 补记额度账本。"""
+    route_steps = [f"跳过 {s['channel']}：{s['reason']}" for s in skipped]
+    errors = []
+
+    async def attempt(idx, channel, target_model):
+        body = await _pick_candidate_payload(payload, channel, target_model)
+        key_seq = _channel_key_sequence(st, channel)
+        last = None
+        for k_i, key in enumerate(key_seq or [None]):
+            try:
+                data, latency_ms, resp_headers = await upstream.chat_once(_with_key(channel, key), body)
+                return {"idx": idx, "channel": channel, "data": data, "latency_ms": latency_ms,
+                        "headers": resp_headers, "key": key}
+            except UpstreamError as e:
+                last = e
+                if e.status_code in (401, 403, 429) and k_i < len(key_seq) - 1:
+                    continue
+                if quota_mod.is_free(quota_mod.read(channel)) and quota_mod.detect_exhausted_error(e.status_code, str(e)):
+                    _quota_mark_exhausted(st, channel)
+                    errors.append(str(e))
+                    route_steps.append(f"候选{idx} {channel['name']} 免费额度用尽，已标记并跳过")
+                    raise _RaceUnavailable() from e
+                breaker.record_failure(channel["id"], str(e))
+                errors.append(str(e))
+                route_steps.append(f"候选{idx} {channel['name']} 失败({e.status_code or '异常'})")
+                raise _RaceUnavailable() from e
+        breaker.record_failure(channel["id"], str(last or "未知错误"))
+        errors.append(str(last or "未知错误"))
+        route_steps.append(f"候选{idx} {channel['name']} 失败")
+        raise _RaceUnavailable()
+
+    tasks, meta = [], {}
+    for i, (c, m) in enumerate(candidates[:RACE_MAX], 1):
+        t = asyncio.create_task(attempt(i, c, m))
+        tasks.append(t)
+        meta[t] = (i, c)
+    winner = None
+    pending = set(tasks)
+    try:
+        while pending and winner is None:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                idx, ch = meta[t]
+                try:
+                    winner = t.result()
+                except _RaceUnavailable:
+                    continue
+                except Exception as e:  # 兜底：未预期异常也视为该候选失败
+                    errors.append(str(e))
+                    breaker.record_failure(ch["id"], str(e))
+                    route_steps.append(f"候选{idx} {ch['name']} 失败({type(e).__name__})")
+                    continue
+                route_steps.append(f"候选{idx} {ch['name']} 竞速胜出")
+                break
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for r in results:
+            if isinstance(r, dict) and r is not winner:
+                try:  # 落败但已成功的候选：消耗的额度照实记账
+                    _quota_settle(st, r["channel"], r.get("headers"), _extract_usage(r["data"]))
+                except Exception:
+                    pass
+    if winner is None:
+        latency_ms = int((time.time() - t0) * 1000)
+        st.log_request(channel_id=None, channel_name="(全部候选失败)", model=model, status="error",
+                       latency_ms=latency_ms, error="; ".join(errors)[:1000], client_ip=client_ip,
+                       req_summary=_summarize_request(payload),
+                       route_note="；".join(route_steps) or "无候选")
+        return _err_response("所有候选渠道均失败：" + ("; ".join(errors) or "未知错误"))
+
+    channel, data, latency_ms = winner["channel"], winner["data"], winner["latency_ms"]
+    breaker.record_success(channel["id"])
+    latency.record(channel["id"], latency_ms)
+    _mark_key_success(st, channel, winner["key"] or "")
+    usage = _extract_usage(data)
+    _quota_settle(st, channel, winner.get("headers"), usage)
+    st.log_request(channel_id=channel["id"], channel_name=channel["name"], model=model,
+                   alias=model, status="success", status_code=200, latency_ms=latency_ms,
+                   client_ip=client_ip, req_summary=_summarize_request(payload),
+                   route_note="；".join(route_steps),
+                   **usage)
+    headers = {"X-Route-Channel": _channel_header(channel["name"]), "X-Route-Latency": str(latency_ms)}
+    return JSONResponse(data, headers=headers)
+
+
+async def _open_stream_candidate(st, idx, channel, target_model, payload, t0, route_steps, errors):
+    """打开某个候选的上游流（含同渠道 Key 轮换 / 免费耗尽判定）。
+    成功返回 {"resp","key","headers"}；失败返回 None（原因写入 route_steps/errors）。"""
+    body = await _pick_candidate_payload(payload, channel, target_model)
+    key_seq = _channel_key_sequence(st, channel)
+    for k_i, key in enumerate(key_seq or [None]):
+        try:
+            resp = await upstream.chat_stream(_with_key(channel, key), body)
+            latency.record(channel["id"], int((time.time() - t0) * 1000))
+            return {"resp": resp, "key": key, "headers": dict(resp.headers)}
+        except UpstreamError as e:
+            if e.status_code in (401, 403, 429) and k_i < len(key_seq) - 1:
+                route_steps.append(f"候选{idx} {channel['name']} Key#{k_i + 1} 失败({e.status_code})，换下一把")
+                continue
+            # 免费类渠道额度用尽 → 标记耗尽并降级到下一免费候选，绝不改用付费
+            if quota_mod.is_free(quota_mod.read(channel)) and quota_mod.detect_exhausted_error(e.status_code, str(e)):
+                _quota_mark_exhausted(st, channel)
+                errors.append(str(e))
+                route_steps.append(f"候选{idx} {channel['name']} 免费额度用尽，已标记并跳过")
+                return None
+            breaker.record_failure(channel["id"], str(e))
+            errors.append(str(e))
+            route_steps.append(f"候选{idx} {channel['name']} 失败({e.status_code or '异常'})")
+            return None
+    return None
+
+
+async def _relay_stream(st, model, client_ip, t0, req_summary, route_steps, idx,
+                        channel, target_model, resp, used_key, stream_headers, state):
+    """把胜出渠道的 SSE 流转发给客户端。
+    state={"started": False, "pre_error": ""}：
+    - 正常结束：记成功日志 + 结算额度；
+    - 首个 chunk 前异常：写入 state["pre_error"] 后返回，由调用方降级下一候选；
+    - 已开始传输后异常：记错误日志并给客户端错误收尾。"""
+    tee = upstream.StreamTee(resp)
+    try:
+        # SSE 注释行携带实际渠道名，客户端解析器会忽略，便于核对路由
+        yield f": channel={channel['name']} model={target_model}\n\n".encode("utf-8")
+        async for chunk in tee.iter_sse():
+            state["started"] = True
+            yield chunk
+    except Exception as e:  # 流中断
+        err_txt = f"[{channel['name']}] 流中断: {type(e).__name__}"
+        if state["started"]:
+            _quota_settle(st, channel, stream_headers, tee.usage or tee._estimated_usage())
+            st.log_request(channel_id=channel["id"], channel_name=channel["name"], model=model,
+                           status="error", latency_ms=int((time.time() - t0) * 1000),
+                           stream=True, error=err_txt, client_ip=client_ip,
+                           req_summary=req_summary, route_note="；".join(route_steps))
+            yield b'data: {"error": {"message": "\u4e0a\u6e38\u6d41\u5f0f\u54cd\u5e94\u4e2d\u65ad"}}\n\n'
+            yield b"data: [DONE]\n\n"
+        else:
+            state["pre_error"] = err_txt
+        return
+    usage = tee.usage or tee._estimated_usage()
+    pt = usage.get("prompt_tokens", 0) or 0
+    ct = usage.get("completion_tokens", 0) or 0
+    _mark_key_success(st, channel, used_key or "")
+    _quota_settle(st, channel, stream_headers, {**usage, "total_tokens": usage.get("total_tokens", pt + ct)})
+    st.log_request(channel_id=channel["id"], channel_name=channel["name"], model=model,
+                   status="success", status_code=200, latency_ms=int((time.time() - t0) * 1000),
+                   stream=True, prompt_tokens=pt, completion_tokens=ct,
+                   total_tokens=usage.get("total_tokens", pt + ct), client_ip=client_ip,
+                   req_summary=req_summary,
+                   route_note="；".join(route_steps) + ("" if idx == 1 else "（降级）"))
+
+
+async def _race_open_stream(st, candidates, payload, t0, route_steps, errors):
+    """D3 并发竞速（流式）：前 N 个候选同时建立上游流，最先建立成功的胜出；
+    其余取消，已拿到响应的一并关闭。全败返回 None。"""
+    async def attempt(idx, channel, target_model):
+        res = await _open_stream_candidate(st, idx, channel, target_model, payload, t0, route_steps, errors)
+        if res is None:
+            raise _RaceUnavailable()
+        return {**res, "idx": idx, "channel": channel, "target_model": target_model}
+
+    tasks, meta = [], {}
+    for i, (c, m) in enumerate(candidates[:RACE_MAX], 1):
+        t = asyncio.create_task(attempt(i, c, m))
+        tasks.append(t)
+        meta[t] = (i, c)
+    winner = None
+    pending = set(tasks)
+    try:
+        while pending and winner is None:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                idx, ch = meta[t]
+                try:
+                    winner = t.result()
+                except _RaceUnavailable:
+                    continue
+                except Exception as e:
+                    errors.append(str(e))
+                    breaker.record_failure(ch["id"], str(e))
+                    route_steps.append(f"候选{idx} {ch['name']} 失败({type(e).__name__})")
+                    continue
+                route_steps.append(f"候选{idx} {ch['name']} 竞速胜出")
+                break
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for r in results:
+            if isinstance(r, dict) and r is not winner:
+                resp = r.get("resp")
+                if resp is not None:
+                    try:
+                        await resp.aclose()
+                    except Exception:
+                        pass
+    return winner
+
+
 async def _chat_stream(request: Request, payload, model, client_ip, t0):
     cands, skipped = candidates_for_detail(model)
     if not cands:
@@ -326,79 +542,43 @@ async def _chat_stream(request: Request, payload, model, client_ip, t0):
             return _err_response(_exhausted_error_message(model, skipped), 429)
         return _err_response(f"模型「{model}」没有可路由的渠道", 404)
     candidates = cands
+    use_race = store_mod.get_store().settings.get("default_strategy") == "race"
 
     async def gen():
         errors = []
         route_steps = [f"跳过 {s['channel']}：{s['reason']}" for s in skipped]
         req_summary = _summarize_request(payload)
         st = store_mod.get_store()
-        for idx, (channel, target_model) in enumerate(candidates, 1):
-            body = await _pick_candidate_payload(payload, channel, target_model)
-            key_seq = _channel_key_sequence(st, channel)
-            resp = None
-            used_key = None
-            stream_headers = {}
-            for k_i, key in enumerate(key_seq or [None]):
-                try:
-                    resp = await upstream.chat_stream(_with_key(channel, key), body)
-                    used_key = key
-                    stream_headers = dict(resp.headers)
-                    break
-                except UpstreamError as e:
-                    if e.status_code in (401, 403, 429) and k_i < len(key_seq) - 1:
-                        route_steps.append(f"候选{idx} {channel['name']} Key#{k_i + 1} 失败({e.status_code})，换下一把")
-                        continue
-                    # 免费类渠道额度用尽 → 标记耗尽并降级到下一免费候选，绝不改用付费
-                    if quota_mod.is_free(quota_mod.read(channel)) and quota_mod.detect_exhausted_error(e.status_code, str(e)):
-                        _quota_mark_exhausted(st, channel)
-                        errors.append(str(e))
-                        route_steps.append(f"候选{idx} {channel['name']} 免费额度用尽，已标记并跳过")
-                        resp = None
-                        break
-                    breaker.record_failure(channel["id"], str(e))
-                    errors.append(str(e))
-                    route_steps.append(f"候选{idx} {channel['name']} 失败({e.status_code or '异常'})")
-                    resp = None
-                    break
-            if resp is None:
-                continue
-            breaker.record_success(channel["id"])
-            route_steps.append(f"候选{idx} {channel['name']} 成功")
-            tee = upstream.StreamTee(resp)
-            started = False
-            try:
-                # SSE 注释行携带实际渠道名，客户端解析器会忽略，便于核对路由
-                yield f": channel={channel['name']} model={target_model}\n\n".encode("utf-8")
-                async for chunk in tee.iter_sse():
-                    started = True
-                    yield chunk
-            except Exception as e:  # 流中断
-                err_txt = f"[{channel['name']}] 流中断: {type(e).__name__}"
-                if started:
-                    _quota_settle(st, channel, stream_headers, tee.usage or tee._estimated_usage())
-                    st.log_request(channel_id=channel["id"], channel_name=channel["name"], model=model,
-                                   status="error", latency_ms=int((time.time() - t0) * 1000),
-                                   stream=True, error=err_txt, client_ip=client_ip,
-                                   req_summary=req_summary, route_note="；".join(route_steps))
-                    yield b'data: {"error": {"message": "\u4e0a\u6e38\u6d41\u5f0f\u54cd\u5e94\u4e2d\u65ad"}}\n\n'
-                    yield b"data: [DONE]\n\n"
-                    return
-                breaker.record_failure(channel["id"], err_txt)
-                errors.append(err_txt)
-                route_steps.append(f"候选{idx} {channel['name']} 流未开始即中断")
-                continue
-            usage = tee.usage or tee._estimated_usage()
-            pt = usage.get("prompt_tokens", 0) or 0
-            ct = usage.get("completion_tokens", 0) or 0
-            _mark_key_success(st, channel, used_key or "")
-            _quota_settle(st, channel, stream_headers, {**usage, "total_tokens": usage.get("total_tokens", pt + ct)})
-            st.log_request(channel_id=channel["id"], channel_name=channel["name"], model=model,
-                           status="success", status_code=200, latency_ms=int((time.time() - t0) * 1000),
-                           stream=True, prompt_tokens=pt, completion_tokens=ct,
-                           total_tokens=usage.get("total_tokens", pt + ct), client_ip=client_ip,
-                           req_summary=req_summary,
-                           route_note="；".join(route_steps) + ("" if idx == 1 else "（降级）"))
-            return
+        if use_race:
+            # 并发竞速：先拿到胜出流，再转发
+            w = await _race_open_stream(st, candidates, payload, t0, route_steps, errors)
+            if w is not None:
+                channel, target_model = w["channel"], w["target_model"]
+                breaker.record_success(channel["id"])
+                route_steps.append(f"候选{w['idx']} {channel['name']} 成功")
+                state = {"started": False, "pre_error": ""}
+                async for out in _relay_stream(st, model, client_ip, t0, req_summary, route_steps, w["idx"],
+                                               channel, target_model, w["resp"], w["key"], w["headers"], state):
+                    yield out
+                return
+        else:
+            for idx, (channel, target_model) in enumerate(candidates, 1):
+                res = await _open_stream_candidate(st, idx, channel, target_model, payload, t0, route_steps, errors)
+                if res is None:
+                    continue
+                breaker.record_success(channel["id"])
+                route_steps.append(f"候选{idx} {channel['name']} 成功")
+                state = {"started": False, "pre_error": ""}
+                async for out in _relay_stream(st, model, client_ip, t0, req_summary, route_steps, idx,
+                                               channel, target_model, res["resp"], res["key"], res["headers"], state):
+                    yield out
+                if state["pre_error"]:
+                    # 首个 chunk 前就断了 → 记失败并降级下一候选
+                    breaker.record_failure(channel["id"], state["pre_error"])
+                    errors.append(state["pre_error"])
+                    route_steps.append(f"候选{idx} {channel['name']} 流未开始即中断")
+                    continue
+                return
         # 全部候选失败
         st.log_request(channel_name="(全部候选失败)", model=model, status="error",
                        latency_ms=int((time.time() - t0) * 1000), stream=True,
@@ -444,6 +624,7 @@ async def embeddings(request: Request):
             continue
         breaker.record_success(channel["id"])
         latency_ms = int((time.time() - t0) * 1000)
+        latency.record(channel["id"], latency_ms)
         usage = _extract_usage(data)
         _quota_settle(store_mod.get_store(), channel, resp_headers, usage)
         store_mod.get_store().log_request(channel_id=channel["id"], channel_name=channel["name"],
@@ -593,6 +774,21 @@ async def channels_update(cid: str, request: Request):
         if c["id"] == cid:
             body["id"] = cid
             merged = {**c, **body}
+            # 额度账本：面板提交的 quota 只覆盖表单字段，账本自动维护的字段（last_updated/free_exhausted 等）
+            # 保留原值；若用户手填了新的剩余额度（>0），解除「已耗尽」标记并按新数据重新计。
+            if isinstance(body.get("quota"), dict):
+                prev = c.get("quota") if isinstance(c.get("quota"), dict) else {}
+                q = {**prev, **body["quota"]}
+                rem = body["quota"].get("remaining")
+                try:
+                    rem_val = None if rem in (None, "") else float(rem)
+                except (TypeError, ValueError):
+                    rem_val = None
+                if rem_val is not None and rem_val > 0:
+                    q["free_exhausted"] = False
+                    q["last_updated"] = time.time()
+                    q["reset_at"] = 0
+                merged["quota"] = q
             # 编辑时 Key 留空 = 保持原 Key（面板不回显加密 Key）
             if not (body.get("api_key") or "").strip() and not (body.get("api_keys") or []):
                 merged["api_keys"] = c.get("api_keys") or ([c["api_key"]] if c.get("api_key") else [])
@@ -750,7 +946,17 @@ async def channels_balance(cid: str, request: Request):
         return JSONResponse({"detail": "渠道不存在"}, status_code=404)
     keys = st.channel_keys(ch)
     result = await balance_mod.query_balance(ch.get("base_url", ""), ch.get("preset", ""), keys[0] if keys else "")
-    return {"id": cid, "name": ch["name"], **result}
+    # L2：余额查询成功且渠道额度单位是同一货币（usd/cny）→ 回写账本 remaining
+    if result.get("ok") and result.get("remaining") is not None:
+        q = quota_mod.normalize(ch.get("quota"))
+        if q["quota_unit"] in ("usd", "cny") and result.get("unit") == q["quota_unit"]:
+            q["remaining"] = max(0.0, float(result["remaining"]))
+            q["last_updated"] = time.time()
+            if quota_mod.is_free(q) and q["remaining"] <= 0:
+                q["free_exhausted"] = True
+            ch["quota"] = q
+            st.save()
+    return {"id": cid, "name": ch["name"], **result, "quota_state": quota_mod.state(ch)}
 
 
 @app.post("/admin/api/channels/{cid}/verify_models")

@@ -606,6 +606,167 @@ class TestKeySequence(unittest.TestCase):
             p1.stop(); p2.stop()
 
 
+class TestLatencyStrategy(unittest.TestCase):
+    """阶段 5 D3：latency 策略按最近延迟 EMA 排序（未测过的按中性先验 1500ms）。"""
+
+    def setUp(self):
+        self.channels = [
+            ch("a", "A", models=("m",), priority=1),
+            ch("b", "B", models=("m",), priority=2),
+            ch("c", "C", models=("m",), priority=3),
+        ]
+        self.patches = inject(make_cfg(self.channels, settings_over={"default_strategy": "latency"}))
+        from backend import router_engine
+        self.re = router_engine
+        self.re.breaker = self.re.CircuitBreaker()
+        self.re.latency.reset()
+
+    def tearDown(self):
+        self.re.latency.reset()
+        release(self.patches)
+
+    def test_unknown_latency_keeps_priority(self):
+        got = [c["id"] for c, _ in self.re.candidates_for("m")]
+        self.assertEqual(got, ["a", "b", "c"])
+
+    def test_fastest_channel_first_and_slow_last(self):
+        self.re.latency.record("a", 5000)
+        self.re.latency.record("b", 200)
+        got = [c["id"] for c, _ in self.re.candidates_for("m")]
+        self.assertEqual(got, ["b", "c", "a"])  # b=200 < c=1500(先验) < a=5000
+
+    def test_ema_smooths(self):
+        self.re.latency.record("a", 1000)
+        self.re.latency.record("a", 2000)
+        self.assertAlmostEqual(self.re.latency.get("a"), 1300.0)  # 1000*0.7 + 2000*0.3
+        self.assertIsNone(self.re.latency.get("nope"))
+
+
+class _FakeStreamResp:
+    """流式竞速测试用：最小 httpx 流响应替身（headers / aiter_bytes / aclose）。"""
+
+    def __init__(self, chunks, headers=None):
+        self._chunks = chunks
+        self.headers = headers or {}
+        self.status_code = 200
+
+    async def aiter_bytes(self):
+        for c in self._chunks:
+            yield c
+
+    async def aclose(self):
+        pass
+
+
+class TestRaceStrategy(unittest.TestCase):
+    """阶段 5 D3：race 策略并发竞速——先成功者胜出；流式先建立者胜出。"""
+
+    def setUp(self):
+        self.cfg = make_cfg(settings_over={"admin_password": "", "auth_required": False,
+                                           "default_strategy": "race"})
+        self.cfg["channels"] = [
+            ch("a", "Slow", models=("m",), priority=1),
+            ch("b", "Fast", models=("m",), priority=2),
+        ]
+        self.patches = inject(self.cfg)
+        from backend import store as store_mod
+        fake = store_mod.get_store()
+        fake.save = lambda: None
+        fake.channel_keys = lambda c: [c.get("api_key")] if c.get("api_key") else []
+        fake.log_request = lambda **kw: None
+        from fastapi.testclient import TestClient
+        from backend import server, router_engine
+        self.server = server
+        router_engine.breaker = router_engine.CircuitBreaker()
+        router_engine.latency.reset()
+        self.client = TestClient(server.app)
+
+    def tearDown(self):
+        self.client.close()
+        release(self.patches)
+
+    def test_race_nonstream_fast_wins(self):
+        from backend import upstream
+        import asyncio as aio
+
+        async def fake_chat_once(ch, payload):
+            if ch["name"] == "Slow":
+                await aio.sleep(0.3)
+                return ({"choices": [{"message": {"content": "slow"}}], "usage": {}}, 300, {})
+            await aio.sleep(0.01)
+            return ({"choices": [{"message": {"content": "fast"}}], "usage": {"total_tokens": 3}}, 10, {})
+
+        with mock.patch.object(upstream, "chat_once", side_effect=fake_chat_once):
+            r = self.client.post("/v1/chat/completions",
+                                 json={"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers.get("X-Route-Channel"), "Fast")
+        self.assertEqual(r.json()["choices"][0]["message"]["content"], "fast")
+
+    def test_race_nonstream_first_fails_second_wins(self):
+        from backend import upstream
+
+        async def fake_chat_once(ch, payload):
+            if ch["name"] == "Slow":
+                raise upstream.UpstreamError("[Slow] HTTP 500: boom", status_code=500)
+            return ({"choices": [{"message": {"content": "fast"}}], "usage": {}}, 10, {})
+
+        with mock.patch.object(upstream, "chat_once", side_effect=fake_chat_once):
+            r = self.client.post("/v1/chat/completions",
+                                 json={"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers.get("X-Route-Channel"), "Fast")
+
+    def test_race_nonstream_all_fail(self):
+        from backend import upstream
+
+        async def fake_chat_once(ch, payload):
+            raise upstream.UpstreamError(f"[{ch['name']}] HTTP 500: boom", status_code=500)
+
+        with mock.patch.object(upstream, "chat_once", side_effect=fake_chat_once):
+            r = self.client.post("/v1/chat/completions",
+                                 json={"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertGreaterEqual(r.status_code, 500)
+
+    def test_race_stream_first_opened_wins(self):
+        from backend import upstream
+        import asyncio as aio
+
+        async def fake_stream(ch, payload):
+            if ch["name"] == "Slow":
+                await aio.sleep(0.3)
+                return _FakeStreamResp([b'data: {"choices":[{"delta":{"content":"slow"}}]}\n\n', b"data: [DONE]\n\n"])
+            await aio.sleep(0.01)
+            return _FakeStreamResp([b'data: {"choices":[{"delta":{"content":"fast"}}]}\n\n', b"data: [DONE]\n\n"])
+
+        with mock.patch.object(upstream, "chat_stream", side_effect=fake_stream):
+            with self.client.stream("POST", "/v1/chat/completions",
+                                    json={"model": "m", "stream": True,
+                                          "messages": [{"role": "user", "content": "hi"}]}) as r:
+                self.assertEqual(r.status_code, 200)
+                body = "".join(r.iter_text())
+        self.assertIn("fast", body)
+        self.assertNotIn("slow", body)
+
+    def test_priority_stream_fallback_still_works(self):
+        # 回归：非竞速（priority）流式：A 500 → 降级 B（重构 _relay_stream 后行为不变）
+        self.cfg["settings"]["default_strategy"] = "priority"
+        from backend import upstream
+
+        async def fake_stream(ch, payload):
+            if ch["name"] == "Slow":
+                raise upstream.UpstreamError("[Slow] HTTP 500: boom", status_code=500)
+            return _FakeStreamResp([b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n', b"data: [DONE]\n\n"])
+
+        with mock.patch.object(upstream, "chat_stream", side_effect=fake_stream):
+            with self.client.stream("POST", "/v1/chat/completions",
+                                    json={"model": "m", "stream": True,
+                                          "messages": [{"role": "user", "content": "hi"}]}) as r:
+                body = "".join(r.iter_text())
+        self.assertIn("Fast", body)  # 胜出渠道的 SSE 注释行
+        self.assertIn("ok", body)
+
+
 class TestQuotaAwareRouting(unittest.TestCase):
     """阶段 5 D1b：quota_aware 按剩余额度排序；免费耗尽渠道被跳过（绝不转付费）。"""
 
@@ -865,6 +1026,54 @@ class TestQuotaLedger(unittest.TestCase):
         _quota_settle(fake, ch, {}, {"total_tokens": 50})
         self.assertEqual(ch["quota"]["remaining"], 850.0)  # 无响应头 → 按 usage 实扣
         self.assertEqual(len(saves), 2)
+
+
+class TestChannelQuotaUpdate(unittest.TestCase):
+    """阶段 5：渠道编辑不丢账本字段；手填新的剩余额度后解除「已耗尽」。"""
+
+    def setUp(self):
+        self.cfg = make_cfg(settings_over={"admin_password": ""})
+        self.cfg["channels"] = [{
+            **ch("a", "A"),
+            "quota": {"quota_type": "free_tier", "remaining": 0, "quota_unit": "tokens",
+                      "free_exhausted": True, "last_updated": 123.0},
+        }]
+        self.patches = inject(self.cfg)
+        from backend import store as store_mod
+        fake = store_mod.get_store()
+        fake.save = lambda: None
+        from fastapi.testclient import TestClient
+        from backend import server
+        self.client = TestClient(server.app)
+
+    def tearDown(self):
+        self.client.close()
+        release(self.patches)
+
+    def test_priority_edit_keeps_quota_and_exhausted(self):
+        r = self.client.put("/admin/api/channels/a", json={"priority": 5})
+        self.assertEqual(r.status_code, 200)
+        q = self.cfg["channels"][0]["quota"]
+        self.assertEqual(q["quota_type"], "free_tier")
+        self.assertTrue(q["free_exhausted"])
+
+    def test_new_remaining_clears_exhausted(self):
+        r = self.client.put("/admin/api/channels/a", json={
+            "quota": {"quota_type": "free_tier", "remaining": 5000, "quota_unit": "tokens", "reset_cycle": "daily"}})
+        self.assertEqual(r.status_code, 200)
+        q = self.cfg["channels"][0]["quota"]
+        self.assertEqual(q["remaining"], 5000.0)
+        self.assertFalse(q["free_exhausted"])
+        self.assertGreater(q["last_updated"], 123.0)
+
+    def test_balance_parsers_expose_numeric_remaining(self):
+        from backend import balance as b
+        r = b._parse_openrouter({"data": {"usage": 1.5, "limit_remaining": 8.5, "is_free_tier": True}})
+        self.assertEqual((r["remaining"], r["unit"]), (8.5, "usd"))
+        r2 = b._parse_deepseek({"balance_infos": [{"currency": "CNY", "total_balance": "28.66"}]})
+        self.assertEqual((r2["remaining"], r2["unit"]), (28.66, "cny"))
+        r3 = b._parse_siliconflow({"data": {"balance": "8.88", "totalBalance": "108.88"}})
+        self.assertEqual((r3["remaining"], r3["unit"]), (8.88, "cny"))
 
 
 class TestQuotaModel(unittest.TestCase):

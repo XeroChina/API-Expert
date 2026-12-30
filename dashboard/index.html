@@ -120,6 +120,9 @@
             <option value="priority">优先级顺序（小数字优先，失败自动切换）</option>
             <option value="round_robin">轮询均衡（依次分发）</option>
             <option value="weighted">权重随机（按权重比例分发）</option>
+            <option value="quota_aware">免费额度优先（额度多的先用，用完自动跳过）</option>
+            <option value="latency">延迟优先（最近响应快的先用）</option>
+            <option value="race">并发竞速（同时试前 3 个，谁先成功用谁）</option>
           </select>
           <span class="chip" id="strategy-saved">已保存</span>
         </div>
@@ -387,6 +390,29 @@ API Key：            （本页「API Keys」中生成的 sk-zj-… 密钥）
       <label>权重（轮询/加权用）</label><input id="ch-weight" type="number" value="1" min="1">
       <label>单渠道超时（秒）</label><input id="ch-timeout" type="number" placeholder="留空用全局设置">
       <label>备注</label><input id="ch-note" placeholder="可选">
+      <label>额度类型（免费额度保护）</label>
+      <select id="ch-quota-type">
+        <option value="paid">付费 / 不限额度（不追踪）</option>
+        <option value="free_tier">免费层（赠送额度）</option>
+        <option value="keyless">免 Key / 无限制</option>
+        <option value="limited">限时免费</option>
+        <option value="points">平台积分</option>
+      </select>
+      <label>剩余额度（可留空）</label>
+      <input id="ch-quota-remaining" type="number" min="0" step="any" placeholder="不填=未知（自动从响应头 / 余额更新）">
+      <label>额度单位</label>
+      <select id="ch-quota-unit">
+        <option value="tokens">tokens（token 数）</option>
+        <option value="requests">requests（请求次数）</option>
+        <option value="usd">USD（美元，余额查询刷新）</option>
+        <option value="cny">CNY（人民币，余额查询刷新）</option>
+      </select>
+      <label>重置周期</label>
+      <select id="ch-quota-reset">
+        <option value="none">不重置</option>
+        <option value="daily">每天 0 点重置</option>
+        <option value="monthly">每月 1 日 0 点重置</option>
+      </select>
     </div>
     <div class="modal-foot">
       <button class="btn" id="ch-test-before-save">测试连通</button>

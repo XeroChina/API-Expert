@@ -62,6 +62,43 @@ class CircuitBreaker:
 
 breaker = CircuitBreaker()
 
+DEFAULT_LATENCY_MS = 1500.0  # 未测过延迟的渠道按此「中性先验」参与 latency 排序
+
+
+class LatencyTracker:
+    """渠道最近响应延迟的 EMA（指数加权移动平均，α=0.3）。仅内存，重启后按中性先验处理。"""
+
+    def __init__(self, alpha: float = 0.3):
+        self.alpha = alpha
+        self._data: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def record(self, channel_id: str, ms):
+        try:
+            v = float(ms)
+        except (TypeError, ValueError):
+            return
+        if v <= 0:
+            return
+        with self._lock:
+            old = self._data.get(channel_id)
+            self._data[channel_id] = v if old is None else old * (1 - self.alpha) + v * self.alpha
+
+    def get(self, channel_id: str, default=None):
+        with self._lock:
+            return self._data.get(channel_id, default)
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return dict(self._data)
+
+    def reset(self):
+        with self._lock:
+            self._data.clear()
+
+
+latency = LatencyTracker()
+
 
 def _enabled_channels() -> list[dict]:
     st = store_mod.get_store()
@@ -99,6 +136,13 @@ def _order_by_strategy(candidates: list[tuple[dict, str]], model: str):
         indexed = list(enumerate(candidates))
         indexed.sort(key=lambda it: (_qkey(it), it[0]))
         return [c for _, c in indexed]
+    if strategy == "latency":
+        # 延迟优先：最近响应越快越靠前；未测过的按中性先验 DEFAULT_LATENCY_MS，再按优先级兜底
+        return sorted(candidates, key=lambda cm: (
+            latency.get(cm[0]["id"], DEFAULT_LATENCY_MS),
+            int(cm[0].get("priority", 100)),
+            cm[0]["id"],
+        ))
     # priority：小数字优先，同优先级按 id 稳定排序
     return sorted(candidates, key=lambda cm: (int(cm[0].get("priority", 100)), cm[0]["id"]))
 

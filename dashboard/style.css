@@ -519,3 +519,5 @@ input[type="checkbox"] { accent-color: var(--primary); width: 15px; height: 15px
   background: var(--accent-grad); color: #fff;
   box-shadow: 0 2px 10px rgba(99,102,241,.4);
 }
+
+.quota-line { margin-top: 2px; font-size: 11px; line-height: 1.35; }
